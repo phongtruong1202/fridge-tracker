@@ -257,6 +257,9 @@ PAGE = """<!doctype html>
   .tabs{display:flex;gap:8px;margin-bottom:12px}
   .tabs button{flex:1;background:#e7f5f7;color:var(--accent)}
   .tabs button.on{background:var(--accent);color:#fff}
+  .subtabs{display:flex;background:rgba(255,255,255,.75);border-radius:12px;padding:4px;margin-bottom:12px}
+  .subtabs button{flex:1;background:transparent;color:#475569;border-radius:9px;padding:9px}
+  .subtabs button.on{background:var(--accent);color:#fff}
   .preset{flex:0 0 auto;font-size:15px;padding:8px 12px;border-radius:999px;background:#fff7e6;color:#8a5a00;border:1px solid #f2d492;font-weight:600}
   .preset .x{color:#c92a2a;margin-left:6px}
   .need{background:#fff7e6;color:#8a5a00}
@@ -274,6 +277,11 @@ PAGE = """<!doctype html>
     <button id="tab-set" onclick="show('set')">Settings</button>
   </div>
   <div id="view-inv">
+  <div class="subtabs" role="tablist">
+    <button id="subtab-items" class="on" onclick="showSub('items')">Items (<span id="itemcount">0</span>)</button>
+    <button id="subtab-add" onclick="showSub('add')">＋ Add</button>
+  </div>
+  <div id="sub-add" style="display:none">
   <div class="card">
     <div class="chips" id="presets" style="margin-top:0"><span>Quick-add:</span></div>
   </div>
@@ -343,8 +351,11 @@ PAGE = """<!doctype html>
       <div id="receipt-review"></div>
     </div>
   </div>
+  </div>
+  <div id="sub-items">
   <input id="search" placeholder="Search items…" oninput="render()">
   <div class="card" id="list"></div>
+  </div>
   </div>
   <div id="view-shop" style="display:none">
     <div class="card">
@@ -406,6 +417,12 @@ PAGE = """<!doctype html>
 </main>
 <script>
 let items=[], presets=[], shopping=[], editingId=null;
+function showSub(k){
+  for(const x of ['items','add']){
+    document.getElementById('sub-'+x).style.display=k===x?'':'none';
+    document.getElementById('subtab-'+x).className=k===x?'on':'';
+  }
+}
 function show(v){
   for(const k of ['inv','shop','set']){
     document.getElementById('view-'+k).style.display=v===k?'':'none';
@@ -514,6 +531,7 @@ async function loadShop(){
 }
 function renderShop(){
   document.getElementById('shopcount').textContent=shopping.length;
+  document.getElementById('itemcount').textContent=items.length;
   const el=document.getElementById('shoplist');
   if(!shopping.length){el.innerHTML='<div class="empty">Shopping list is empty.</div>';return;}
   el.innerHTML=shopping.map(i=>`
@@ -576,7 +594,7 @@ function render(){
   const q=document.getElementById('search').value.toLowerCase();
   const shown=items.filter(i=>i.name.toLowerCase().includes(q));
   const el=document.getElementById('list');
-  if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Add your first item above.</div>'; return; }
+  if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Tap ＋ Add to add your first item.</div>'; return; }
   el.innerHTML=shown.map(i=>`
     <div class="item">
       <div class="grow"><div class="name">${esc(i.name)}</div>
@@ -594,6 +612,7 @@ function render(){
 function edit(id){
   const i=items.find(x=>x.id===id); if(!i) return;
   editingId=id;
+  showSub('add');
   document.getElementById('name').value=i.name;
   document.getElementById('qty').value=i.qty;
   setUnit(i.unit);
@@ -625,6 +644,7 @@ async function add(){
     await fetch('/api/items/'+editingId,{method:'PATCH',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)});
     cancelEdit();
+    showSub('items');
   } else {
     await fetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)});
@@ -795,6 +815,7 @@ async function confirmReceipt(){
   alert('Added '+d.count+' item(s)'+(d.skipped?', skipped '+d.skipped:'')+'.');
   document.getElementById('receipt-review').innerHTML='';
   document.getElementById('receipt-text').value='';
+  showSub('items');
   load();
 }
 loadAll();

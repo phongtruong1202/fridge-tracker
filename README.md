@@ -121,3 +121,8 @@ units added dynamically) and description auto-parse on name blur:
 v3.2 receipt photo scan: camera capture in-app, Pi OCR via tesseract
 (sudo apt install -y tesseract-ocr), parsed review; paste-text remains
 as fallback. Expandable sections get a rotating chevron + aria-expanded.
+
+v3.3 Inventory sub-tabs: Items (search + list, default) and Add
+(quick-add, manual form, receipt import). Edit jumps to Add; saving an
+edit or confirming a receipt returns to Items; normal adds stay on Add
+for unloading groceries.
