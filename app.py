@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.21"
-APP_UPDATED = "2026-12-30 00:05 PST"
+APP_VERSION = "5.22"
+APP_UPDATED = "2026-12-30 00:08 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -497,9 +497,14 @@ PAGE = """<!doctype html>
   *{box-sizing:border-box}
   input,select,textarea{max-width:100%;min-width:0}
   .row>*{min-width:0}
+  #doors-open{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);z-index:2;
+    background:rgba(15,23,42,.85);border:2px solid rgba(255,255,255,.85);color:#fff;
+    border-radius:999px;padding:14px 34px;font-size:18px;font-weight:700;cursor:pointer;
+    box-shadow:0 4px 18px rgba(0,0,0,.45)}
+  #doors.open #doors-open{opacity:0;pointer-events:none;transition:opacity .2s}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
-<div id="doors"><div class="glow"></div><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
+<div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
 <div id="splash" onclick="endSplash()">
   <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
   <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
@@ -899,6 +904,7 @@ async function loadSettings(){
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
+  if(st.has_door) applyDoorPhoto(st.door_version);
 }
 async function uploadBg(input){
   const file=input.files[0]; if(!file) return;
@@ -1065,6 +1071,35 @@ function renderUrgent(){
     ((exp||soon)&&urgentFilter?`<button class="urgent-pill" onclick="setUrgent('')">✕ Clear filter</button>`:'');
 }
 
+function applyDoorPhoto(v){
+  document.querySelectorAll('#doors .door').forEach((d,i)=>{
+    d.style.backgroundImage=`url(/door-photo?v=${v||0})`;
+    d.style.backgroundSize='200% 100%';
+    d.style.backgroundPosition=i===0?'left center':'right center';
+  });
+}
+async function uploadDoor(input){
+  const file=input.files[0]; if(!file) return;
+  const img=new Image();
+  img.onload=()=>{
+    const max=1600, scale=Math.min(1,max/Math.max(img.width,img.height));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+    canvas.toBlob(async blob=>{
+      const r=await fetch('/api/door-photo',{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
+      if(r.ok){applyDoorPhoto(Date.now());alert('Door photo updated. Reopen the app to see it.');}
+      else alert('Upload failed.');
+    },'image/jpeg',0.82);
+  };
+  img.src=URL.createObjectURL(file);
+}
+function openDoors(){
+  const d=document.getElementById('doors');
+  if(!d){ endSplash(); return; }
+  d.classList.add('open');
+  setTimeout(()=>{ if(d.parentNode) d.remove(); endSplash(); },650);
+}
 function maybeOpenDoors(){
   const d=document.getElementById('doors');
   if(!d) return;
@@ -1076,9 +1111,6 @@ function maybeOpenDoors(){
   }catch(e){}
   if(!play || matchMedia('(prefers-reduced-motion: reduce)').matches){ d.remove(); endSplash(); return; }
   d.style.pointerEvents='auto';
-  d.onclick=()=>{ d.remove(); endSplash(); };
-  requestAnimationFrame(()=>requestAnimationFrame(()=>d.classList.add('open')));
-  setTimeout(()=>{ if(d.parentNode) d.remove(); endSplash(); },750);
 }
 let splashDone=false;
 function endSplash(){
@@ -1742,6 +1774,13 @@ def _bg_path():
 def _b64u(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
+
+def _door_path():
+    for ext in BG_EXTS:
+        path = os.path.join(HERE, "door" + ext)
+        if os.path.exists(path):
+            return path
+    return None
 
 def _b64u_dec(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -3014,6 +3053,9 @@ class Handler(BaseHTTPRequestHandler):
             bg = _bg_path()
             settings["has_background"] = bg is not None
             settings["bg_version"] = int(os.path.getmtime(bg)) if bg else 0
+            door = _door_path()
+            settings["has_door"] = door is not None
+            settings["door_version"] = int(os.path.getmtime(door)) if door else 0
             with db() as conn:
                 staples = [dict(r) for r in conn.execute(
                     "SELECT * FROM staples ORDER BY name COLLATE NOCASE")]
@@ -3028,6 +3070,9 @@ class Handler(BaseHTTPRequestHandler):
             bg = _bg_path()
             out["has_background"] = bg is not None
             out["bg_version"] = int(os.path.getmtime(bg)) if bg else 0
+            door = _door_path()
+            out["has_door"] = door is not None
+            out["door_version"] = int(os.path.getmtime(door)) if door else 0
             self._json(out)
         elif path == "/background":
             bg = _bg_path()
@@ -3047,6 +3092,17 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(200, ctype, len(body),
                           {"ETag": etag,
                            "Cache-Control": "private, max-age=86400"})
+            self.wfile.write(body)
+        elif path == "/door-photo":
+            door = _door_path()
+            if door is None:
+                return self._json({"error": "no door photo"}, 404)
+            with open(door, "rb") as f:
+                body = f.read()
+            ctype = {".jpg": "image/jpeg", ".png": "image/png",
+                     ".webp": "image/webp"}[os.path.splitext(door)[1]]
+            self._headers(200, ctype, len(body),
+                          {"Cache-Control": "private, max-age=86400"})
             self.wfile.write(body)
         elif path == "/api/history.xlsx":
             if not self._cookie_authed():
@@ -3486,7 +3542,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
                 conn.commit()
             return self._json({"ok": True, "saved": allowed})
-        if path == "/api/background":
+        if path in ("/api/background", "/api/door-photo"):
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
             try:
@@ -3506,14 +3562,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "not a JPEG, PNG, or WebP image"}, 400)
             if not _image_ok(data):
                 return self._json({"error": "image dimensions unreasonable"}, 400)
+            stem = "door" if path == "/api/door-photo" else "background"
             for old_ext in BG_EXTS:
-                old = os.path.join(HERE, "background" + old_ext)
+                old = os.path.join(HERE, stem + old_ext)
                 if os.path.exists(old):
                     os.remove(old)
-            tmp = os.path.join(HERE, f"background.tmp{os.getpid()}-{threading.get_ident()}")
+            tmp = os.path.join(HERE, f"{stem}.tmp{os.getpid()}-{threading.get_ident()}")
             with open(tmp, "wb") as f:
                 f.write(data)
-            os.replace(tmp, os.path.join(HERE, "background" + ext))
+            os.replace(tmp, os.path.join(HERE, stem + ext))
             return self._json({"ok": True, "bytes": len(data)}, 201)
         if path == "/api/password":
             if not self._cookie_authed():

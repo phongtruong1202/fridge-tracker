@@ -17,3 +17,6 @@ fridge.db-shm
 *.tmp
 .*.tmp
 icons/
+door.jpg
+door.png
+door.webp
