@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.20"
-APP_UPDATED = "2026-12-29 23:55 PST"
+APP_VERSION = "5.21"
+APP_UPDATED = "2026-12-30 00:05 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -491,6 +491,12 @@ PAGE = """<!doctype html>
     opacity:0;transition:opacity .4s}
   #doors.open .glow{opacity:1}
   @media (prefers-reduced-motion:reduce){#doors{display:none}}
+  :root{--bg:#f4f6f8} :root[data-theme="dark"]{--bg:#0b1120}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0b1120}}
+  html,body{background:var(--bg)}
+  *{box-sizing:border-box}
+  input,select,textarea{max-width:100%;min-width:0}
+  .row>*{min-width:0}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
@@ -804,8 +810,8 @@ PAGE = """<!doctype html>
           <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password" style="flex:1 0 100%">
           <button onclick="changePw()" style="flex:1 0 100%">Change password</button>
         </div>
-        <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
       </div>
+      <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
     </div>
   </div>
 </main>
@@ -842,7 +848,8 @@ function syncThemeColor(){
   const m=document.querySelector('meta[name="theme-color"]');
   if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
 }
-function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();
+function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();renderSwatches();}
+function initSettingsUI(){
 try{
   const sel=document.getElementById('theme-sel');
   if(sel){
@@ -875,17 +882,18 @@ document.querySelectorAll('#view-set .setting').forEach(sec=>{
   h.replaceWith(btn);
   sec.appendChild(body);
 });
-renderSwatches();}
+}
+initSettingsUI();
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
   if(save){clearTimeout(dimTimer);dimTimer=setTimeout(()=>saveSetting('dim',v),400);}
 }
 async function loadSettings(){
-  renderSwatches();
   const r=await fetch('/api/settings'); if(r.status===401){location.reload();return;}
   const st=await r.json();
   if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
+  renderSwatches();
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
@@ -1089,8 +1097,9 @@ async function loadAll(){
   render(); renderPresets(); renderShop(); applySettings(d.settings); maybeOpenDoors();
 }
 function applySettings(st){
-  renderSwatches();
   if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
+  renderSwatches(); syncThemeColor();
+  if(st.last_backup) document.getElementById('last-backup').textContent=st.last_backup;
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
@@ -1978,13 +1987,22 @@ MANIFEST = json.dumps({
               {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
 }).encode()
 
+_PAGE_HASH = None
+def _page_hash():
+    global _PAGE_HASH
+    if _PAGE_HASH is None:
+        import hashlib
+        _PAGE_HASH = hashlib.sha256(PAGE.encode()).hexdigest()[:12]
+    return _PAGE_HASH
+
+
 SERVICE_WORKER = b"""
 self.addEventListener('install', e => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!=='fridge-__VERSION__').map(k=>caches.delete(k)))).then(()=>clients.claim())));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   const path = new URL(e.request.url).pathname;
-  e.respondWith(fetch(e.request).then(r => {
+  e.respondWith(fetch(e.request,{cache:'no-store'}).then(r => {
     if (r.ok && (path === '/' || path === '/api/bootstrap')) {
       const copy = r.clone();
       caches.open('fridge-__VERSION__').then(c => c.put(e.request, copy));
@@ -2941,7 +2959,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.webmanifest":
             return self._send(200, "application/manifest+json", MANIFEST)
         if path == "/sw.js":
-            return self._send(200, "text/javascript", SERVICE_WORKER.replace(b"__VERSION__", APP_VERSION.encode()),
+            return self._send(200, "text/javascript", SERVICE_WORKER.replace(b"__VERSION__", _page_hash().encode()),
                               {"Service-Worker-Allowed": "/"})
         if path in ("/icon-192.png", "/icon-512.png"):
             size = 192 if "192" in path else 512
