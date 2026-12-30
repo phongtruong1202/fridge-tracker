@@ -36,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+APP_VERSION = "5.9"
+APP_UPDATED = "2026-12-29 22:38 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -730,6 +732,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="setting">
         <p style="color:var(--muted);font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
+        <p style="color:var(--muted);font-size:12px;text-align:right;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
         <h3>Change password</h3>
         <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
         <div class="row">
@@ -2773,7 +2776,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "login required"}, 401)
             return self._login()
         if path == "/":
-            self._send(200, "text/html; charset=utf-8", PAGE.encode())
+            self._send(200, "text/html; charset=utf-8", PAGE.replace("__VERSION__", APP_VERSION).replace("__UPDATED__", APP_UPDATED).encode())
         elif path == "/api/push/key":
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
