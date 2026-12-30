@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.19"
-APP_UPDATED = "2026-12-29 23:51 PST"
+APP_VERSION = "5.20"
+APP_UPDATED = "2026-12-29 23:55 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -476,8 +476,24 @@ PAGE = """<!doctype html>
   header{background:color-mix(in srgb,var(--accent) 28%,var(--bar))}
   .tabs button{white-space:nowrap}
   .t-label{white-space:nowrap}
+
+  #doors{position:fixed;inset:0;z-index:70;perspective:1200px;pointer-events:none}
+  #doors .door{position:absolute;top:0;bottom:0;width:50.5%;
+    background:linear-gradient(180deg,#334155,#1e293b);
+    transition:transform .55s cubic-bezier(.3,.7,.3,1);will-change:transform}
+  #doors .door.left{left:0;transform-origin:left center;border-right:1px solid rgba(255,255,255,.15)}
+  #doors .door.right{right:0;transform-origin:right center;border-left:1px solid rgba(255,255,255,.15)}
+  #doors .handle{position:absolute;top:38%;width:6px;height:22%;border-radius:3px;background:rgba(255,255,255,.55)}
+  #doors .left .handle{right:14px} #doors .right .handle{left:14px}
+  #doors.open .left{transform:rotateY(-105deg)}
+  #doors.open .right{transform:rotateY(105deg)}
+  #doors .glow{position:absolute;inset:0;background:radial-gradient(ellipse at center,rgba(254,243,199,.35),transparent 65%);
+    opacity:0;transition:opacity .4s}
+  #doors.open .glow{opacity:1}
+  @media (prefers-reduced-motion:reduce){#doors{display:none}}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
+<div id="doors"><div class="glow"></div><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
 <div id="splash" onclick="endSplash()">
   <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
   <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
@@ -827,6 +843,19 @@ function syncThemeColor(){
   if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
 }
 function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();
+try{
+  const sel=document.getElementById('theme-sel');
+  if(sel){
+    const lab=document.createElement('label');
+    lab.style.cssText='display:flex;align-items:center;gap:8px;margin-top:10px;font-size:15px';
+    const cb=document.createElement('input'); cb.type='checkbox';
+    cb.checked=localStorage.getItem('fridge-doors')!=='0';
+    cb.onchange=()=>localStorage.setItem('fridge-doors',cb.checked?'1':'0');
+    lab.appendChild(cb); lab.appendChild(document.createTextNode('Fridge door opening animation'));
+    sel.parentNode.appendChild(lab);
+  }
+}catch(e){}
+
 // Make every Settings section expandable/collapsible
 document.querySelectorAll('#view-set .setting').forEach(sec=>{
   const h=sec.querySelector('h3');
@@ -1027,6 +1056,22 @@ function renderUrgent(){
     (soon?`<button class="urgent-pill soon ${urgentFilter==='soon'?'on-soon':''}" onclick="setUrgent('soon')">⏰ ${soon} expiring soon</button>`:'')+
     ((exp||soon)&&urgentFilter?`<button class="urgent-pill" onclick="setUrgent('')">✕ Clear filter</button>`:'');
 }
+
+function maybeOpenDoors(){
+  const d=document.getElementById('doors');
+  if(!d) return;
+  let play=true;
+  try{
+    if(localStorage.getItem('fridge-doors')==='0') play=false;
+    if(sessionStorage.getItem('fridge-doors-played')) play=false;
+    sessionStorage.setItem('fridge-doors-played','1');
+  }catch(e){}
+  if(!play || matchMedia('(prefers-reduced-motion: reduce)').matches){ d.remove(); endSplash(); return; }
+  d.style.pointerEvents='auto';
+  d.onclick=()=>{ d.remove(); endSplash(); };
+  requestAnimationFrame(()=>requestAnimationFrame(()=>d.classList.add('open')));
+  setTimeout(()=>{ if(d.parentNode) d.remove(); endSplash(); },750);
+}
 let splashDone=false;
 function endSplash(){
   if(splashDone) return; splashDone=true;
@@ -1041,7 +1086,7 @@ async function loadAll(){
   items=d.items; presets=d.presets; shopping=d.shopping; staples=d.staples||[]; renderStaples();
   document.getElementById('last-updated').textContent='last refresh at '+
     new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
-  render(); renderPresets(); renderShop(); applySettings(d.settings);
+  render(); renderPresets(); renderShop(); applySettings(d.settings); maybeOpenDoors();
 }
 function applySettings(st){
   renderSwatches();
