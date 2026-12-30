@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.24"
-APP_UPDATED = "2026-12-30 00:15 PST"
+APP_VERSION = "5.25"
+APP_UPDATED = "2026-12-30 00:17 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -706,6 +706,10 @@ PAGE = """<!doctype html>
           <button class="ghost" onclick="removeBg()">Remove</button>
         </div>
         <input id="bgfile" type="file" accept="image/*" style="display:none" onchange="uploadBg(this)">
+        <div class="row" style="margin-top:8px">
+          <button class="ghost" onclick="document.getElementById('doorfile').click()">🚪 Fridge door photo</button>
+        </div>
+        <input id="doorfile" type="file" accept="image/*" style="display:none" onchange="uploadDoor(this)">
       </div>
       <div class="setting">
         <h3>Background dim</h3>
