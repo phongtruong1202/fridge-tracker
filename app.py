@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.15"
-APP_UPDATED = "2026-12-29 23:31 PST"
+APP_VERSION = "5.16"
+APP_UPDATED = "2026-12-29 23:36 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -458,6 +458,20 @@ PAGE = """<!doctype html>
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--soft:color-mix(in srgb,var(--accent) 22%,transparent);--accent-hi:color-mix(in srgb,var(--accent) 45%,#ffffff)}}
   button.ghost{background:var(--soft);color:var(--accent-hi);border:1px solid color-mix(in srgb,var(--accent-hi) 65%,transparent)}
   .tabs button:not(.on){background:var(--soft);color:var(--accent-hi)}
+
+  :root{--bar:rgba(248,250,252,.82);--ghost-bg:rgba(15,23,42,.06);--ghost-border:rgba(15,23,42,.14);--ghost-text:#0f172a}
+  :root[data-theme="dark"]{--bar:rgba(15,23,42,.80);--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bar:rgba(15,23,42,.80);--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}}
+  button.ghost{background:var(--ghost-bg)!important;color:var(--ghost-text)!important;border:1px solid var(--ghost-border)!important}
+  .chip{background:var(--ghost-bg);color:var(--ghost-text);border:1px solid var(--ghost-border)}
+  header{position:sticky;top:0;z-index:30;background:var(--bar);color:var(--text);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid var(--border);padding:calc(10px + env(safe-area-inset-top)) 16px 10px}
+  .tabs{background:var(--bar);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-top:1px solid var(--border)}
+  .tabs button{background:transparent!important;color:var(--muted);border:0;border-radius:12px;padding:6px 4px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;font-weight:600;line-height:1.1}
+  .tabs button .t-ico{font-size:20px;line-height:1}
+  .tabs button.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent)}
+  :root[data-theme="dark"] .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}}
+  .swatch.on{transform:scale(1.1);box-shadow:0 0 0 2px var(--card),0 0 0 4px var(--text)}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -481,10 +495,10 @@ PAGE = """<!doctype html>
 <span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
 <main>
   <div class="tabs">
-    <button id="tab-inv" class="on" onclick="show('inv')">Inventory (<span id="itemcount">0</span>)</button>
-    <button id="tab-add" onclick="show('add')">＋ Add</button>
-    <button id="tab-shop" onclick="show('shop')">Shopping (<span id="shopcount">0</span>)</button>
-    <button id="tab-set" onclick="show('set')">Settings</button>
+    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico">🧊</span>Inventory (<span id="itemcount">0</span>)</button>
+    <button id="tab-add" onclick="show('add')"><span class="t-ico">＋</span>Add</button>
+    <button id="tab-shop" onclick="show('shop')"><span class="t-ico">🛒</span>Shop (<span id="shopcount">0</span>)</button>
+    <button id="tab-set" onclick="show('set')"><span class="t-ico">⚙️</span>Settings</button>
   </div>
   <div id="view-inv">
   <div class="urgent-strip" id="urgent-strip"></div>
@@ -794,7 +808,7 @@ function show(v){
 const ACCENTS=['#0b7285','#1971c2','#2b8a3e','#e8590c','#c2255c','#6741d9','#343a40'];
 function renderSwatches(){
   document.getElementById('swatches').innerHTML=ACCENTS.map(c=>
-    `<button type="button" class="swatch" style="background:${c}" onclick="setAccent('${c}')" aria-label="Accent ${c}"></button>`).join('');
+    `<button type="button" class="swatch${c===getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()?' on':''}" style="background:${c}" onclick="setAccent('${c}')" aria-label="Accent ${c}"></button>`).join('');
 }
 async function saveSetting(key,value){
   await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -808,7 +822,7 @@ function syncThemeColor(){
   const m=document.querySelector('meta[name="theme-color"]');
   if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
 }
-function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();}
+function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();renderSwatches();}
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
