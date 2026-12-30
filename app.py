@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.23"
-APP_UPDATED = "2026-12-30 00:14 PST"
+APP_VERSION = "5.24"
+APP_UPDATED = "2026-12-30 00:15 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -502,11 +502,9 @@ PAGE = """<!doctype html>
     border-radius:999px;padding:14px 34px;font-size:18px;font-weight:700;cursor:pointer;
     box-shadow:0 4px 18px rgba(0,0,0,.45)}
   #doors.open #doors-open{opacity:0;pointer-events:none;transition:opacity .2s}
-</style></head><body class="splash">
+</style></head><body>
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
-<div id="splash" onclick="endSplash()">
-  <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
   <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
     color:#fff;border-radius:999px;padding:12px 26px;font-size:17px;font-weight:700;
     cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45);text-shadow:none">
