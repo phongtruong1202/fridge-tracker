@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.27"
-APP_UPDATED = "2026-12-30 00:28 PST"
+APP_VERSION = "5.28"
+APP_UPDATED = "2026-12-30 00:40 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -705,6 +705,7 @@ PAGE = """<!doctype html>
         <input id="bgfile" type="file" accept="image/*" style="display:none" onchange="uploadBg(this)">
         <div class="row" style="margin-top:8px">
           <button class="ghost" onclick="document.getElementById('doorfile').click()">🚪 Fridge door photo</button>
+          <button class="ghost" onclick="removeDoor()">Remove door photo</button>
         </div>
         <input id="doorfile" type="file" accept="image/*" style="display:none" onchange="uploadDoor(this)">
         <p style="margin:10px 0 4px">🧲 Door magnet photos (small, fast-loading):</p>
@@ -931,6 +932,11 @@ async function uploadBg(input){
   };
   img.src=URL.createObjectURL(file);
   input.value='';
+}
+async function removeDoor(){
+  await fetch('/api/door-photo',{method:'DELETE'});
+  document.querySelectorAll('#doors .door').forEach(d=>d.style.backgroundImage='');
+  alert('Door photo removed. Magnets stay.');
 }
 async function removeBg(){
   await fetch('/api/background',{method:'DELETE'});
@@ -3858,6 +3864,11 @@ class Handler(BaseHTTPRequestHandler):
             bg = _bg_path()
             if bg is not None:
                 os.remove(bg)
+            return self._json({"ok": True})
+        if parts == ["api", "door-photo"]:
+            door = _door_path()
+            if door is not None:
+                os.remove(door)
             return self._json({"ok": True})
         if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"], ["api", "staples"]) and parts[2].isdigit():
             table = {"presets": "presets", "shopping": "shopping", "staples": "staples"}[parts[1]]
