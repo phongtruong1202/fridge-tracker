@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.25"
-APP_UPDATED = "2026-12-30 00:17 PST"
+APP_VERSION = "5.26"
+APP_UPDATED = "2026-12-30 00:25 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -505,11 +505,6 @@ PAGE = """<!doctype html>
 </style></head><body>
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
-  <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
-    color:#fff;border-radius:999px;padding:12px 26px;font-size:17px;font-weight:700;
-    cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45);text-shadow:none">
-    Open inventory <span class="chevron">▶</span></button>
-</div>
 <header style="display:flex;justify-content:space-between;align-items:center">
 <h1>🧊 Fridge Tracker</h1>
 <div style="display:flex;flex-direction:column;align-items:center;gap:2px">
@@ -1138,6 +1133,7 @@ function applySettings(st){
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
+  if(st.has_door) applyDoorPhoto(st.door_version);
 }
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
