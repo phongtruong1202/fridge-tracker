@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.12"
-APP_UPDATED = "2026-12-29 23:03 PST"
+APP_VERSION = "5.13"
+APP_UPDATED = "2026-12-29 23:16 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -315,13 +315,13 @@ PAGE = """<!doctype html>
     background-repeat:no-repeat}
   #dimmer{position:fixed;inset:0;background:rgba(var(--dim-rgb),var(--dim));z-index:-1;pointer-events:none}
   .swatches{display:flex;gap:8px;flex-wrap:wrap}
-  .swatch{width:44px;height:44px;border-radius:50%;flex:0 0 44px;padding:0;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+  .swatch{width:38px;height:38px;flex:0 0 38px;border-radius:50%;padding:0;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.25)}
   input[type=range]{flex:1}
   .setting{padding:10px 0;border-bottom:1px solid var(--border)}
   .setting:last-child{border-bottom:0}
   .setting h3{margin:0 0 6px;font-size:16px}
   .setting p{margin:0 0 8px;color:var(--muted);font-size:14px}
-  header{background:var(--accent);color:#fff;padding:16px}
+  header{background:var(--accent);color:#fff;padding:calc(12px + env(safe-area-inset-top)) 16px 14px}
   header h1{margin:0;font-size:22px}
   main{max-width:640px;margin:0 auto;padding:14px}
   .card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
@@ -436,6 +436,22 @@ PAGE = """<!doctype html>
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:var(--soft)}
+
+  :root[data-theme="dark"]{color-scheme:dark;--accent-hi:color-mix(in srgb,var(--accent) 55%,#ffffff)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--accent-hi:color-mix(in srgb,var(--accent) 55%,#ffffff)}}
+  :root[data-theme="dark"] #expiry,:root[data-theme="dark"] input[type="date"]{background:rgba(245,158,11,.16);color:#fef3c7;border-color:#f59e0b}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) #expiry,:root:not([data-theme="light"]) input[type="date"]{background:rgba(245,158,11,.16);color:#fef3c7;border-color:#f59e0b}}
+  #hist-from,#hist-to{background:var(--input)!important;color:var(--text)!important;border-color:var(--border)!important}
+  :root[data-theme="dark"] .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}}
+  :root[data-theme="dark"] .urgent-pill.soon{background:rgba(15,23,42,.78);color:#fdba74;border-color:rgba(251,146,60,.45)}
+  :root[data-theme="dark"] .urgent-pill.exp{background:rgba(15,23,42,.78);color:#fca5a5;border-color:rgba(248,113,113,.45)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .urgent-pill.soon{background:rgba(15,23,42,.78);color:#fdba74;border-color:rgba(251,146,60,.45)}
+  :root:not([data-theme="light"]) .urgent-pill.exp{background:rgba(15,23,42,.78);color:#fca5a5;border-color:rgba(248,113,113,.45)}}
+  .field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px}
+  .field label{font-size:12px;font-weight:600;color:var(--muted);padding-left:2px}
+  .field input,.field select{width:100%;box-sizing:border-box}
+  #shoplist .actions{display:flex!important;width:auto;margin-left:auto;flex:0 0 auto}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -478,9 +494,11 @@ PAGE = """<!doctype html>
   </div>
   <div class="card">
     <div class="row">
-      <input id="name" class="wide" placeholder="Item name — try: 2 lb ground beef" autocomplete="off" onblur="autoParseName()">
-      <input id="qty" type="number" min="0" step="any" value="1" aria-label="Quantity">
-      <select id="unit">
+      <input id="name" style="flex:1 0 100%" placeholder="Item name — try: 2 lb ground beef" autocomplete="off" enterkeyhint="done" onblur="autoParseName()">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="qty" type="number" inputmode="decimal" min="0" step="any" value="1" aria-label="Quantity" style="flex:1">
+      <select id="unit" style="flex:1.4">
         <option value="">— unit —</option>
         <option value="Pcs">Pcs</option>
         <option value="pack">pack</option>
@@ -505,14 +523,17 @@ PAGE = """<!doctype html>
       </select>
     </div>
     <div class="row" style="margin-top:8px">
-      <select id="location"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option><option>Counter</option><option>Cabinet</option><option>Bathroom</option><option>Household</option></select>
-      <select id="kind" aria-label="Raw or cooked">
+      <select id="location" style="flex:1"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option><option>Counter</option><option>Cabinet</option><option>Bathroom</option><option>Household</option></select>
+      <select id="kind" aria-label="Raw or cooked" style="flex:1.2">
         <option value="raw">🥬 Raw</option>
         <option value="cooked">🍲 Cooked leftover</option>
         <option value="household">🧴 Household / non-food</option>
       </select>
-      <input id="expiry" type="date" aria-label="Expiry date" title="Expiry date">
-      <button id="addbtn" onclick="add()">Add</button>
+    </div>
+    <div class="row" style="margin-top:8px;align-items:flex-end">
+      <div class="field"><label for="expiry">Expiry date (optional)</label>
+      <input id="expiry" type="date" aria-label="Expiry date"></div>
+      <button id="addbtn" onclick="add()" style="flex:0 0 auto;min-width:96px;height:46px">Add</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button>
@@ -700,23 +721,25 @@ PAGE = """<!doctype html>
         <div id="hist-box" style="display:none;margin-top:8px">
           <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
           <div class="row">
-            <input type="date" id="hist-from" aria-label="From date">
-            <input type="date" id="hist-to" aria-label="To date">
+            <div class="field"><label for="hist-from">From</label><input type="date" id="hist-from" aria-label="From date"></div>
+            <div class="field"><label for="hist-to">To</label><input type="date" id="hist-to" aria-label="To date"></div>
           </div>
           <div class="row" style="margin-top:8px">
-            <select id="hist-reason" aria-label="Reason filter">
+            <select id="hist-reason" aria-label="Reason filter" style="flex:1">
               <option value="">All reasons</option>
               <option value="used_up">Used up</option>
               <option value="zero">Qty to zero</option>
               <option value="manual">Removed manually</option>
               <option value="expired">☠️ Expired / tossed</option>
             </select>
-            <select id="hist-wasted" aria-label="Wasted filter">
+            <select id="hist-wasted" aria-label="Wasted filter" style="flex:1">
               <option value="">Wasted: all</option>
               <option value="1">Wasted only</option>
               <option value="0">Not wasted</option>
             </select>
-            <select id="hist-sort" aria-label="Sort">
+          </div>
+          <div class="row" style="margin-top:8px">
+            <select id="hist-sort" aria-label="Sort" style="flex:1 0 100%">
               <option value="removed_desc">Newest first</option>
               <option value="removed_asc">Oldest first</option>
               <option value="name">Name A–Z</option>
@@ -734,14 +757,14 @@ PAGE = """<!doctype html>
       </div>
       <div class="setting">
         <p style="color:var(--muted);font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
-        <p style="color:var(--muted);font-size:12px;text-align:right;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
         <h3>Change password</h3>
         <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
         <div class="row">
-          <input id="pw-cur" type="password" placeholder="Current password" autocomplete="current-password">
-          <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password">
-          <button onclick="changePw()">Change</button>
+          <input id="pw-cur" type="password" placeholder="Current password" autocomplete="current-password" style="flex:1 0 100%">
+          <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password" style="flex:1 0 100%">
+          <button onclick="changePw()" style="flex:1 0 100%">Change password</button>
         </div>
+        <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
       </div>
     </div>
   </div>
@@ -2889,7 +2912,7 @@ class Handler(BaseHTTPRequestHandler):
                 wasted = conn.execute(
                     "SELECT COUNT(*) FROM history WHERE wasted=1").fetchone()[0]
                 top = [dict(r) for r in conn.execute(
-                    "SELECT name, COUNT(*) AS n FROM history GROUP BY name COLLATE NOCASE"
+                    "SELECT COALESCE(NULLIF(canonical, ''), LOWER(name)) AS name, COUNT(*) AS n FROM history GROUP BY COALESCE(NULLIF(canonical, ''), LOWER(name))"
                     " ORDER BY n DESC LIMIT 5")]
             return self._json({"history": rows, "total": total,
                                "wasted": wasted, "top": top})
