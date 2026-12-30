@@ -286,48 +286,70 @@ PAGE = """<!doctype html>
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Fridge Tracker</title>
 <style>
-  :root{--accent:#0b7285;--dim:0.55}
-  body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#f4f6f8;color:#17212b;
-    background-size:cover;background-position:center;background-attachment:fixed;min-height:100vh}
-  #dimmer{position:fixed;inset:0;background:rgba(244,246,248,var(--dim));z-index:-1;pointer-events:none}
+  :root{--accent:#0b7285;--dim:0.55;--card:rgba(255,255,255,.88);--text:#17212b;
+    --muted:#64748b;--border:#edf1f4;--input:#fff;--dim-rgb:244,246,248;--soft:#e7f5f7}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]){--card:rgba(30,41,59,.86);--text:#f1f5f9;
+      --muted:#94a3b8;--border:rgba(255,255,255,.1);--input:rgba(15,23,42,.85);
+      --dim-rgb:11,17,32;--soft:rgba(56,189,248,.16)}}
+  :root[data-theme="dark"]{--card:rgba(30,41,59,.86);--text:#f1f5f9;
+    --muted:#94a3b8;--border:rgba(255,255,255,.1);--input:rgba(15,23,42,.85);
+    --dim-rgb:11,17,32;--soft:rgba(56,189,248,.16)}
+  body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#f4f6f8;color:var(--text);
+    min-height:100vh}
+  #bg{position:fixed;inset:0;z-index:-2;background-size:cover;background-position:center;
+    background-repeat:no-repeat}
+  #dimmer{position:fixed;inset:0;background:rgba(var(--dim-rgb),var(--dim));z-index:-1;pointer-events:none}
   .swatches{display:flex;gap:8px;flex-wrap:wrap}
   .swatch{width:44px;height:44px;border-radius:50%;flex:0 0 44px;padding:0;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.25)}
   input[type=range]{flex:1}
-  .setting{padding:10px 0;border-bottom:1px solid #edf1f4}
+  .setting{padding:10px 0;border-bottom:1px solid var(--border)}
   .setting:last-child{border-bottom:0}
   .setting h3{margin:0 0 6px;font-size:16px}
-  .setting p{margin:0 0 8px;color:#64748b;font-size:14px}
+  .setting p{margin:0 0 8px;color:var(--muted);font-size:14px}
   header{background:var(--accent);color:#fff;padding:16px}
   header h1{margin:0;font-size:22px}
   main{max-width:640px;margin:0 auto;padding:14px}
-  .card{background:#fff;border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
-  input,select,button{font-size:17px;padding:11px;border-radius:10px;border:1px solid #cbd5e1}
+  .card{background:var(--card);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+  input,select,button{font-size:17px;padding:11px;border-radius:10px;border:1px solid #cbd5e1;background:var(--input);color:var(--text)}
   .row{display:flex;gap:8px;flex-wrap:wrap}
   .row>*{flex:1;min-width:90px}
   .row .wide{flex:2.2}
   button{background:var(--accent);color:#fff;border:0;font-weight:600;cursor:pointer}
-  button.ghost{background:#e7f5f7;color:var(--accent)}
+  button.ghost{background:var(--soft);color:var(--accent)}
   button.danger{background:#e03131}
-  .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid #edf1f4;flex-wrap:wrap}
+  .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
   .actions{display:flex;gap:8px;width:100%;justify-content:flex-end}
   .actions button{font-size:15px;padding:8px 14px}
   .item:last-child{border-bottom:0}
   .grow{flex:1 1 150px;min-width:150px}
   .name{font-weight:650;font-size:18px;overflow-wrap:anywhere}
-  .meta{color:#64748b;font-size:14px;margin-top:2px}
+  .meta{color:var(--muted);font-size:14px;margin-top:2px}
   .soon{color:#d9480f;font-weight:700}
   .expired{color:#c92a2a;font-weight:700}
   .qtybtn{width:44px;height:44px;flex:0 0 44px;font-size:22px;padding:0}
   .qty{min-width:52px;text-align:center;font-weight:700;white-space:nowrap}
   .qtyctl{display:flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:auto}
-  .empty{color:#64748b;text-align:center;padding:18px 0}
+  .empty{color:var(--muted);text-align:center;padding:18px 0}
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
-  .chips span{font-size:13px;color:#64748b;margin-right:2px}
-  .chip{flex:0 0 auto;font-size:14px;padding:6px 12px;border-radius:999px;background:#e7f5f7;color:var(--accent);font-weight:600}
+  .chips span{font-size:13px;color:var(--muted);margin-right:2px}
+  .chip{flex:0 0 auto;font-size:14px;padding:6px 12px;border-radius:999px;background:var(--soft);color:var(--accent);font-weight:600}
   .chip.clear{background:#f1f5f9;color:#475569}
   #search{width:100%;box-sizing:border-box;margin-bottom:12px}
-  .tabs{display:flex;gap:8px;margin-bottom:12px}
-  .tabs button{flex:1;background:#e7f5f7;color:var(--accent)}
+  .tabs{position:fixed;left:0;right:0;bottom:0;z-index:40;display:flex;gap:8px;
+    padding:10px 14px calc(10px + env(safe-area-inset-bottom));
+    background:var(--card);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    border-top:1px solid var(--border)}
+  main{padding-bottom:96px}
+  body.splash .tabs{opacity:0;pointer-events:none}
+  .urgent-strip{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .urgent-pill{flex:0 0 auto;font-size:14px;padding:8px 14px;border-radius:999px;
+    font-weight:700;border:1px solid var(--border);background:var(--card);color:var(--muted)}
+  .urgent-pill.exp{background:rgba(220,38,38,.14);color:#dc2626}
+  .urgent-pill.soon{background:rgba(234,88,12,.16);color:#d9480f}
+  .urgent-pill.on-exp{background:#dc2626;color:#fff}
+  .urgent-pill.on-soon{background:#d9480f;color:#fff}
+  .tabs button{flex:1;background:var(--soft);color:var(--accent)}
   .tabs button.on{background:var(--accent);color:#fff}
   .subtabs{display:flex;background:rgba(255,255,255,.75);border-radius:12px;padding:4px;margin-bottom:12px}
   .subtabs button{flex:1;background:transparent;color:#475569;border-radius:9px;padding:9px}
@@ -337,7 +359,7 @@ PAGE = """<!doctype html>
   .need{background:#fff7e6;color:#8a5a00}
   .expand-head{width:100%;display:flex;justify-content:space-between;align-items:center;
     background:none;border:none;font-size:17px;font-weight:600;padding:4px 2px;cursor:pointer;color:inherit}
-  .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:#64748b}
+  .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:var(--muted)}
   .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
   .item.cooked{background:rgba(249,115,22,.14);border-left:5px solid #f97316;
     border-radius:8px;padding-left:6px}
@@ -393,7 +415,7 @@ PAGE = """<!doctype html>
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
 </style></head><body class="splash">
-<div id="dimmer"></div>
+<div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
   <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
   <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
@@ -420,6 +442,7 @@ PAGE = """<!doctype html>
     <button id="tab-set" onclick="show('set')">Settings</button>
   </div>
   <div id="view-inv">
+  <div class="urgent-strip" id="urgent-strip"></div>
   <div class="subtabs" role="tablist">
     <button id="subtab-items" class="on" onclick="showSub('items')">Items (<span id="itemcount">0</span>)</button>
     <button id="subtab-add" onclick="showSub('add')">＋ Add</button>
@@ -493,7 +516,7 @@ PAGE = """<!doctype html>
         style="display:none" onchange="scanBarcode(this)">
       <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button>
       <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
-      <span id="photo-state" style="font-size:13px;color:#64748b"></span>
+      <span id="photo-state" style="font-size:13px;color:var(--muted)"></span>
       <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
     </div>
   </div>
@@ -511,7 +534,7 @@ PAGE = """<!doctype html>
         <input type="file" id="receipt-file" accept="image/*,.txt,text/plain"
           style="display:none" onchange="scanReceipt(this)">
       </div>
-      <p id="receipt-status" style="color:#64748b;font-size:14px;margin:8px 0">
+      <p id="receipt-status" style="color:var(--muted);font-size:14px;margin:8px 0">
         Point the camera at the receipt — the Pi reads it. Or paste text below.
         Review every line before adding; expiry is a suggestion.</p>
       <button class="expand-head" id="ocr-head" aria-expanded="false"
@@ -622,8 +645,15 @@ PAGE = """<!doctype html>
         </div>
       </div>
       <div class="setting">
+        <h3>🌗 Appearance</h3>
+        <p>Light, dark, or follow your phone. Saved on this device.</p>
+        <select id="theme-sel" onchange="setTheme(this.value)" aria-label="Appearance">
+          <option value="system">System</option><option value="light">Light</option>
+          <option value="dark">Dark</option></select>
+      </div>
+      <div class="setting">
         <h3>Time zone</h3>
-        <p style="color:#64748b;font-size:14px;margin:0 0 8px">Used for expiry dates and the 8 a.m. reminder. Server time now: <span id="server-time">…</span></p>
+        <p style="color:var(--muted);font-size:14px;margin:0 0 8px">Used for expiry dates and the 8 a.m. reminder. Server time now: <span id="server-time">…</span></p>
         <select id="timezone" onchange="saveSetting('timezone',this.value);setTimeout(load,300)">
           <option value="America/Los_Angeles">Los Angeles (Pacific)</option>
           <option value="America/Denver">Denver (Mountain)</option>
@@ -635,7 +665,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="setting">
         <h3>⭐ Staples (auto shopping list)</h3>
-        <p style="color:#64748b;font-size:14px;margin:0 0 8px">When a staple drops to its minimum, it is added to the shopping list automatically.</p>
+        <p style="color:var(--muted);font-size:14px;margin:0 0 8px">When a staple drops to its minimum, it is added to the shopping list automatically.</p>
         <div class="row">
           <input id="staple-name" class="wide" placeholder="e.g. Eggs" autocomplete="off">
           <input id="staple-min" type="number" min="0" step="any" value="2" aria-label="Minimum quantity" style="max-width:80px">
@@ -649,12 +679,12 @@ PAGE = """<!doctype html>
           <span>📊 Consumption history</span><span class="chevron">▶</span>
         </button>
         <div id="hist-box" style="display:none;margin-top:8px">
-          <p id="hist-summary" style="color:#64748b;font-size:14px;margin:0 0 8px">Loading…</p>
+          <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
           <div id="hist-list" style="font-size:14px"></div>
         </div>
       </div>
       <div class="setting">
-        <p style="color:#64748b;font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
+        <p style="color:var(--muted);font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
         <h3>Change password</h3>
         <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
         <div class="row">
@@ -705,7 +735,7 @@ async function loadSettings(){
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
-  if(st.has_background) document.body.style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
+  if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
 }
 async function uploadBg(input){
   const file=input.files[0]; if(!file) return;
@@ -718,7 +748,7 @@ async function uploadBg(input){
     canvas.toBlob(async blob=>{
       const r=await fetch('/api/background',{method:'POST',
         headers:{'Content-Type':'image/jpeg'},body:blob});
-      if(r.ok){document.body.style.backgroundImage=`url(/background?t=${Date.now()})`;alert('Background updated.');}
+      if(r.ok){document.getElementById('bg').style.backgroundImage=`url(/background?t=${Date.now()})`;alert('Background updated.');}
       else alert('Upload failed.');
     },'image/jpeg',0.82);
   };
@@ -727,7 +757,7 @@ async function uploadBg(input){
 }
 async function removeBg(){
   await fetch('/api/background',{method:'DELETE'});
-  document.body.style.backgroundImage='';
+  document.getElementById('bg').style.backgroundImage='';
 }
 async function changePw(){
   const cur=document.getElementById('pw-cur').value, nw=document.getElementById('pw-new').value;
@@ -791,7 +821,7 @@ function renderShop(){
   if(!shopping.length){el.innerHTML='<div class="empty">Shopping list is empty.</div>';return;}
   const order=['Produce','Meat','Seafood','Dairy & Eggs','Frozen','Bakery','Pantry','Other'];
   el.innerHTML=order.filter(sec=>shopping.some(i=>(i.section||'Other')===sec)).map(sec=>
-    `<div style="font-weight:700;color:#64748b;margin:12px 0 4px">${sec}</div>`+
+    `<div style="font-weight:700;color:var(--muted);margin:12px 0 4px">${sec}</div>`+
     shopping.filter(i=>(i.section||'Other')===sec).map(i=>`
     <div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
     <div class="meta">need ${i.qty}${i.unit?' '+esc(i.unit):''}</div></div>
@@ -813,8 +843,13 @@ async function need(id){
   loadShop(); alert(i.name+' added to shopping list.');
 }
 async function bought(id){
-  await fetch('/api/shopping/'+id+'/bought',{method:'POST'});
+  const i=shopping.find(x=>x.id===id);
+  if(i && !confirm('Mark '+i.name+' as bought and add it to inventory?')) return;
+  const r=await fetch('/api/shopping/'+id+'/bought',{method:'POST'});
+  const d=await r.json().catch(()=>({}));
   loadShop(); load();
+  if(r.ok) showToast('✅ Bought '+d.name+' ('+d.qty+(d.unit?' '+d.unit:'')+') → '+d.location+
+    (d.expiry?', expires '+d.expiry:''));
 }
 async function delShop(id){
   await fetch('/api/shopping/'+id,{method:'DELETE'}); loadShop();
@@ -843,6 +878,24 @@ async function refreshPage(btn){
   undoTimer=setTimeout(()=>{t.style.display='none';},2000);
   setTimeout(()=>{icon.style.transition='none';icon.style.transform='';},720);
 }
+function setTheme(t){
+  if(t==='system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme',t);
+  try{localStorage.setItem('fridge-theme',t);}catch(e){}
+  const sel=document.getElementById('theme-sel'); if(sel) sel.value=t;
+}
+try{const _t=localStorage.getItem('fridge-theme'); if(_t) setTheme(_t);}catch(e){}
+let urgentFilter='';
+function setUrgent(f){ urgentFilter=(urgentFilter===f?'':f); render(); }
+function renderUrgent(){
+  const el=document.getElementById('urgent-strip'); if(!el) return;
+  const exp=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;}).length;
+  const soon=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;}).length;
+  el.innerHTML=
+    (exp?`<button class="urgent-pill exp ${urgentFilter==='exp'?'on-exp':''}" onclick="setUrgent('exp')">☠️ ${exp} expired</button>`:'')+
+    (soon?`<button class="urgent-pill soon ${urgentFilter==='soon'?'on-soon':''}" onclick="setUrgent('soon')">⏰ ${soon} expiring soon</button>`:'')+
+    ((exp||soon)&&urgentFilter?`<button class="urgent-pill" onclick="setUrgent('')">✕ Clear filter</button>`:'');
+}
 let splashDone=false;
 function endSplash(){
   if(splashDone) return; splashDone=true;
@@ -865,7 +918,7 @@ function applySettings(st){
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
-  if(st.has_background) document.body.style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
+  if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
 }
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
@@ -968,7 +1021,10 @@ function render(){
   const q=document.getElementById('search').value.toLowerCase();
   const fl=document.getElementById('filter-loc').value;
   const sb=document.getElementById('sort-by').value;
+  renderUrgent();
   let shown=items.filter(i=>i.name.toLowerCase().includes(q));
+  if(urgentFilter==='exp') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;});
+  if(urgentFilter==='soon') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;});
   if(fl==='cooked'||fl==='household') shown=shown.filter(i=>i.kind===fl);
   else if(fl) shown=shown.filter(i=>i.location===fl);
   if(sb==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
@@ -1230,7 +1286,7 @@ function renderCookPick(){
     align-items:center;padding:8px 4px;border-bottom:1px solid #e2e8f0">
     <input type="checkbox" class="cook-check" value="${i.id}" checked
       style="width:20px;height:20px">
-    <span>${esc(i.name)} <span style="color:#64748b">${i.qty}${i.unit?' '+esc(i.unit):''}</span></span>
+    <span>${esc(i.name)} <span style="color:var(--muted)">${i.qty}${i.unit?' '+esc(i.unit):''}</span></span>
     </label>`).join(''):'<div class="empty">No items yet.</div>';
 }
 function toggleCook(){
@@ -1242,7 +1298,7 @@ function toggleCook(){
 }
 async function cookIdeas(btn){
   const el=document.getElementById('cook-result');
-  el.innerHTML='<p style="color:#64748b">Thinking…</p>'; btn.disabled=true;
+  el.innerHTML='<p style="color:var(--muted)">Thinking…</p>'; btn.disabled=true;
   try{
     const r=await fetch('/api/cook',{method:'POST',
       headers:{'Content-Type':'application/json'},
@@ -2901,21 +2957,49 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "not found"}, 404)
                 preset = conn.execute(
                     "SELECT * FROM presets WHERE name=? COLLATE NOCASE", (row["name"],)).fetchone()
-                expiry = ""
-                location = "Fridge"
+                prior = conn.execute(
+                    "SELECT * FROM items WHERE name=? COLLATE NOCASE "
+                    "ORDER BY id DESC LIMIT 1", (row["name"],)).fetchone()
+                if prior is None:
+                    prior = conn.execute(
+                        "SELECT * FROM history WHERE name=? COLLATE NOCASE "
+                        "ORDER BY id DESC LIMIT 1", (row["name"],)).fetchone()
+                # defaults by store section, refined by preset/prior item
+                section_defaults = {
+                    "Produce": ("Fridge", 7), "Meat": ("Fridge", 3),
+                    "Seafood": ("Fridge", 2), "Dairy & Eggs": ("Fridge", 10),
+                    "Frozen": ("Freezer", 90), "Bakery": ("Pantry", 5),
+                    "Pantry": ("Pantry", 180), "Other": ("Fridge", 7)}
+                location, expiry_days = section_defaults.get(
+                    _section(row["name"]), ("Fridge", 7))
+                unit = row["unit"]
+                kind = None
+                if prior is not None:
+                    location = prior["location"] or location
+                    unit = unit or prior["unit"]
+                    try:
+                        kind = prior["kind"]
+                    except (IndexError, KeyError):
+                        kind = None
                 if preset is not None:
                     location = preset["location"]
+                    unit = unit or preset["unit"]
                     if preset["expiry_days"]:
-                        from datetime import timedelta
-                        expiry = (_today() + timedelta(days=preset["expiry_days"])).isoformat()
+                        expiry_days = preset["expiry_days"]
+                expiry = (_today() + timedelta(days=expiry_days)).isoformat() \
+                    if expiry_days else ""
+                if not kind:
+                    kind = "household" if location in ("Household", "Bathroom") else "raw"
                 cur = conn.execute(
                     "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
-                    (row["name"], row["qty"], row["unit"], location, expiry,
-                     _today().isoformat(),
-                     "household" if location in ("Household", "Bathroom") else "raw"))
+                    (row["name"], row["qty"], unit, location, expiry,
+                     _today().isoformat(), kind))
                 conn.execute("DELETE FROM shopping WHERE id=?", (int(parts[2]),))
                 conn.commit()
-            return self._json({"id": cur.lastrowid}, 201)
+            return self._json({"id": cur.lastrowid, "name": row["name"],
+                               "qty": row["qty"], "unit": unit,
+                               "location": location, "expiry": expiry,
+                               "kind": kind}, 201)
         if path != "/api/items":
             return self._json({"error": "not found"}, 404)
         d = self._body(allow_list=True)
