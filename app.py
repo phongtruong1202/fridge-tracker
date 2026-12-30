@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.9"
-APP_UPDATED = "2026-12-29 22:38 PST"
+APP_VERSION = "5.10"
+APP_UPDATED = "2026-12-29 22:52 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -154,6 +154,7 @@ def db():
     conn = sqlite3.connect(DB, timeout=10, factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA synchronous=" + ("NORMAL" if os.environ.get("FRIDGE_SQLITE_SYNCHRONOUS", "FULL").upper() == "NORMAL" else "FULL"))
     return conn
 
@@ -308,7 +309,7 @@ PAGE = """<!doctype html>
   :root[data-theme="dark"]{--card:rgba(30,41,59,.86);--text:#f1f5f9;
     --muted:#94a3b8;--border:rgba(255,255,255,.1);--input:rgba(15,23,42,.85);
     --dim-rgb:11,17,32;--soft:rgba(56,189,248,.16)}
-  body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#f4f6f8;color:var(--text);
+  body{font-family:-apple-system,system-ui,sans-serif;margin:0;overscroll-behavior-y:contain;background:#f4f6f8;color:var(--text);
     min-height:100vh}
   #bg{position:fixed;inset:0;z-index:-2;background-size:cover;background-position:center;
     background-repeat:no-repeat}
@@ -323,7 +324,7 @@ PAGE = """<!doctype html>
   header{background:var(--accent);color:#fff;padding:16px}
   header h1{margin:0;font-size:22px}
   main{max-width:640px;margin:0 auto;padding:14px}
-  .card{background:var(--card);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+  .card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
   input,select,button{font-size:17px;padding:11px;border-radius:10px;border:1px solid #cbd5e1;background:var(--input);color:var(--text)}
   .row{display:flex;gap:8px;flex-wrap:wrap}
   .row>*{flex:1;min-width:90px}
@@ -333,8 +334,10 @@ PAGE = """<!doctype html>
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) button.ghost{color:#7dd3fc;border-color:#7dd3fc}}
   :root[data-theme="dark"] button.ghost{color:#7dd3fc;border-color:#7dd3fc}
   button.danger{background:#e03131}
-  .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
-  .actions{display:flex;gap:8px;width:100%;justify-content:flex-end}
+  .item{display:flex;align-items:center;gap:8px;padding:12px 0;content-visibility:auto;contain-intrinsic-size:0 76px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .actions{display:none;gap:8px;width:100%;justify-content:flex-end}
+  .item.open .actions{display:flex}
+  .item{cursor:pointer}
   .actions button{font-size:15px;padding:8px 14px}
   .item:last-child{border-bottom:0}
   .grow{flex:1 1 150px;min-width:150px}
@@ -343,7 +346,7 @@ PAGE = """<!doctype html>
   .soon{color:#d9480f;font-weight:700}
   .expired{color:#c92a2a;font-weight:700}
   .qtybtn{width:44px;height:44px;flex:0 0 44px;font-size:22px;padding:0}
-  .qty{min-width:52px;text-align:center;font-weight:700;white-space:nowrap}
+  .qty{min-width:52px;text-align:center;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
   .qtyctl{display:flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:auto}
   .empty{color:var(--muted);text-align:center;padding:18px 0}
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
@@ -422,7 +425,7 @@ PAGE = """<!doctype html>
   .exp-pill.expired{background:#fee2e2;color:#b91c1c}
   #expiry{border:2px solid #f59e0b;background:#fffbeb;color:#17212b;font-weight:700}
   .item.expired-item{background:rgba(220,38,38,.12);border:2px solid #dc2626;
-    border-radius:12px;padding:6px;animation:deadPulse 1.6s ease-in-out infinite}
+    border-radius:12px;padding:6px;}
   @keyframes deadPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.0)}
     50%{box-shadow:0 0 14px 2px rgba(220,38,38,.45)}}
   .dead-badge{background:#7f1d1d;color:#fff;font-size:12px;font-weight:800;
@@ -454,16 +457,13 @@ PAGE = """<!doctype html>
 <span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
 <main>
   <div class="tabs">
-    <button id="tab-inv" class="on" onclick="show('inv')">Inventory</button>
+    <button id="tab-inv" class="on" onclick="show('inv')">Inventory (<span id="itemcount">0</span>)</button>
+    <button id="tab-add" onclick="show('add')">＋ Add</button>
     <button id="tab-shop" onclick="show('shop')">Shopping (<span id="shopcount">0</span>)</button>
     <button id="tab-set" onclick="show('set')">Settings</button>
   </div>
   <div id="view-inv">
   <div class="urgent-strip" id="urgent-strip"></div>
-  <div class="subtabs" role="tablist">
-    <button id="subtab-items" class="on" onclick="showSub('items')">Items (<span id="itemcount">0</span>)</button>
-    <button id="subtab-add" onclick="showSub('add')">＋ Add</button>
-  </div>
   <div id="sub-add" style="display:none">
   <div class="card">
     <button class="expand-head" id="quick-head" aria-expanded="false"
@@ -570,7 +570,7 @@ PAGE = """<!doctype html>
   </div>
   </div>
   <div id="sub-items">
-  <input id="search" placeholder="Search items…" oninput="render()">
+  <input id="search" placeholder="Search items…" oninput="debouncedRender()">
   <div class="row" style="margin:8px 0">
     <select id="filter-loc" onchange="render()" aria-label="Filter by location">
       <option value="">All locations</option><option>Fridge</option>
@@ -747,17 +747,18 @@ PAGE = """<!doctype html>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
 <script>
 let items=[], presets=[], shopping=[], staples=[], editingId=null;
-function showSub(k){
-  for(const x of ['items','add']){
-    document.getElementById('sub-'+x).style.display=k===x?'':'none';
-    document.getElementById('subtab-'+x).className=k===x?'on':'';
-  }
-}
+function showSub(k){ show(k==='add'?'add':'inv'); }
 function show(v){
+  const view=(v==='add')?'inv':v;
   for(const k of ['inv','shop','set']){
-    document.getElementById('view-'+k).style.display=v===k?'':'none';
+    document.getElementById('view-'+k).style.display=view===k?'':'none';
+  }
+  for(const k of ['inv','add','shop','set']){
     document.getElementById('tab-'+k).className=v===k?'on':'';
   }
+  document.getElementById('sub-add').style.display=v==='add'?'':'none';
+  document.getElementById('sub-items').style.display=v==='add'?'none':'';
+  document.getElementById('urgent-strip').style.display=v==='add'?'none':'';
 }
 const ACCENTS=['#0b7285','#1971c2','#2b8a3e','#e8590c','#c2255c','#6741d9','#343a40'];
 function renderSwatches(){
@@ -939,6 +940,10 @@ function renderUrgent(){
   const el=document.getElementById('urgent-strip'); if(!el) return;
   const exp=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;}).length;
   const soon=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;}).length;
+  try{
+    if(exp&&navigator.setAppBadge) navigator.setAppBadge(exp);
+    else if(navigator.clearAppBadge) navigator.clearAppBadge();
+  }catch(e){}
   el.innerHTML=
     (exp?`<button class="urgent-pill exp ${urgentFilter==='exp'?'on-exp':''}" onclick="setUrgent('exp')">☠️ ${exp} expired</button>`:'')+
     (soon?`<button class="urgent-pill soon ${urgentFilter==='soon'?'on-soon':''}" onclick="setUrgent('soon')">⏰ ${soon} expiring soon</button>`:'')+
@@ -995,10 +1000,11 @@ const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗']
 [/phở|bún|mì/,'🍜'],[/rau|cải/,'🥬'],[/cà phê/,'☕'],[/trà/,'🍵'],
 [/bánh/,'🍰'],[/chuối/,'🍌'],[/cam|chanh/,'🍊'],[/táo/,'🍎'],[/dừa/,'🥥'],
 [/đậu|tofu/,'⬜'],[/nước mắm|tương/,'🥫'],[/ớt/,'🌶️'],[/tỏi|hành/,'🧅']];
+const EMOJI_RE=EMOJI.map(([re,e])=>[new RegExp('(^|[^\\p{L}\\p{M}\\p{N}])(?:'+re.source+')s?(?![\\p{L}\\p{M}\\p{N}])','u'),e]);
 function itemIcon(i){
   if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
   const n=i.name.toLowerCase();
-  const hit=EMOJI.find(([re])=>new RegExp('(^|[^\\p{L}\\p{M}\\p{N}])(?:'+re.source+')s?(?![\\p{L}\\p{M}\\p{N}])','u').test(n));
+  const hit=EMOJI_RE.find(([re])=>re.test(n));
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
 }
 let pendingPhoto=null;
@@ -1074,6 +1080,8 @@ function toggleCat(loc){
   localStorage.setItem('collapsedCats',JSON.stringify(c));
   render();
 }
+let _renderTimer=null;
+function debouncedRender(){clearTimeout(_renderTimer);_renderTimer=setTimeout(render,100);}
 function render(){
   document.getElementById('itemcount').textContent=items.length;
   document.getElementById('shopcount').textContent=shopping.length;
@@ -1097,14 +1105,14 @@ function render(){
   const rest=shown.filter(i=>!locOrder.includes(i.location));
   if(rest.length) groups.push('Other');
   const rowHtml=i=>`
-    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}">
+    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}" onclick="this.classList.toggle('open')">
       ${itemIcon(i)}
       <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
       <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
       <div class="qtyctl">
-        <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
+        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},-1)">−</button>
         <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-        <button class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
+        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},1)">+</button>
       </div>
       <div class="actions">
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
@@ -2174,6 +2182,15 @@ def _generate_icon(name):
                 img = base64.b64decode(inline["data"])
                 if len(img) > 2_000_000 or not _image_ok(img):
                     return None
+                try:
+                    from PIL import Image as _PILImage
+                    _im = _PILImage.open(io.BytesIO(img)).convert("RGB")
+                    _im.thumbnail((128, 128))
+                    _buf = io.BytesIO()
+                    _im.save(_buf, "JPEG", quality=82)
+                    img = _buf.getvalue()
+                except Exception:
+                    pass  # no PIL: keep original bytes
                 os.makedirs(ICON_DIR, exist_ok=True)
                 tmp = path + f".tmp{os.getpid()}-{threading.get_ident()}"
                 with open(tmp, "wb") as f:
