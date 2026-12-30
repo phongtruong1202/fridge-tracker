@@ -1,0 +1,14 @@
+[Unit]
+Description=Fridge Tracker
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=your-user
+WorkingDirectory=/home/your-user/fridge-tracker
+ExecStart=/usr/bin/python3 /home/your-user/fridge-tracker/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

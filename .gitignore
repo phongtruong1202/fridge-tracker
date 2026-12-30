@@ -1,0 +1,8 @@
+fridge.db
+password.txt
+api_token.txt
+background.jpg
+background.png
+background.webp
+*.bak
+__pycache__/

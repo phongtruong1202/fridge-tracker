@@ -1,0 +1,102 @@
+# Fridge Tracker — Raspberry Pi Zero 2 W
+
+A tiny local web app: the Pi sits outside the fridge, your phone is the screen.
+No extra cost, no accounts, no cloud. Data stays on the Pi in `fridge.db`.
+
+## What it does
+- Add items with quantity, unit, location (Fridge / Freezer / Door / Pantry) and expiry date
+- Tap **+ / −** to adjust quantity, **Used up** to remove
+- Items expiring within 3 days are highlighted orange; expired ones red
+- Search box; list sorts soonest-expiring first
+- Python standard library only — nothing to `pip install`
+
+## Install (after the Pi is on Wi-Fi)
+1. Copy this whole `fridge-tracker` folder onto the Pi (USB stick, or `scp -r fridge-tracker pi@<pi-ip>:~/` from your computer).
+2. On the Pi, test it first:
+   ```
+   cd ~/fridge-tracker
+   python3 app.py
+   ```
+3. On your phone (same Wi-Fi), open `http://<pi-ip>:8080`.
+   Find the Pi's IP on the Pi with `hostname -I`.
+4. If it works, make it start automatically on boot:
+   ```
+   sudo cp fridge-tracker.service /etc/systemd/system/
+   sudo systemctl enable --now fridge-tracker
+   ```
+   (The service file assumes the folder is at `/home/pi/fridge-tracker` and the
+   user is `pi` — edit those two lines if yours differ.)
+
+## Make it feel like an app
+- **iPhone:** open the page in Safari → Share → *Add to Home Screen*.
+- **Fixed address:** in the Deco app, reserve the Pi's IP (DHCP reservation)
+  so the address never changes. Then a QR-code magnet on the fridge door
+  pointing to `http://<pi-ip>:8080` works forever.
+
+## Safety
+- Local Wi-Fi only. Do **not** port-forward port 8080 to the internet —
+  there is no login, by design, for tap-and-go use at home.
+- Back up your data by copying `fridge.db` off the Pi now and then.
+
+## Security (v2: password login)
+The app binds 0.0.0.0 so both LAN and Tailscale can reach it, which means
+anyone on the home Wi-Fi could open it. Mitigation: a password login.
+Set it before enabling remote access:
+```
+cd ~/fridge-tracker
+printf '%s' 'YOUR-CHOSEN-PASSWORD' > password.txt
+chmod 600 password.txt
+sudo systemctl restart fridge-tracker
+```
+Phones log in once; the cookie lasts 30 days. Changing password.txt and
+restarting invalidates all existing logins. Failed logins are rate-limited
+(10 tries / 5 min per device). Still never port-forward 8080: remote access
+goes through Tailscale only. Optional stricter mode: set FRIDGE_BIND to the
+Pi's Tailscale 100.x address in the service file so the LAN cannot reach
+the app at all (everyone then needs Tailscale, even at home).
+
+v2.1 hardening: request bodies capped at 16 KB (413 beyond that, login
+included), expiry validated server-side as a real YYYY-MM-DD date and
+escaped in the page, service starts after tailscaled, and binding to a
+Tailscale 100.x address retries for up to a minute at boot.
+Plaintext note: LAN logins travel over HTTP inside your WPA Wi-Fi; over
+Tailscale they are WireGuard-encrypted. For zero LAN exposure, bind to the
+Tailscale address only (FRIDGE_BIND) and use Tailscale everywhere.
+
+Deploy notes: the service file in this zip is already set to
+User=your-user and /home/your-user/fridge-tracker for this Pi.
+After joining Tailscale, disable key expiry for the Pi in the admin
+console (Machines -> ... -> Disable Key Expiry) so it does not drop off
+the tailnet after the default 180 days.
+
+v2.3 (merged review changes): expiry quick chips (+3d/+1w/+2w/+1m),
+batch POST for receipt import (max 100, response reports skipped count),
+32 KB body cap, quantity/delta caps, and Bearer API auth using a SEPARATE
+token (FRIDGE_API_TOKEN env or api_token.txt, chmod 600) -- not the login
+password, so Shortcuts can be revoked without changing the password.
+Generate one on the Pi:  openssl rand -hex 24 > api_token.txt
+
+v2.4: quick-add presets (10 seeded, tap to fill form incl. expiry date;
+save your own from the form, x to remove), Shopping tab (add manually or
+tap Need on an inventory item; Bought moves it into inventory using the
+matching preset's location/expiry if one exists), and Edit on any item
+(fills the form, Save changes / Cancel edit). New tables presets/shopping
+are created automatically; existing items are preserved.
+
+v2.5: Settings tab -- background photo upload (resized on phone to max
+1600px JPEG before upload; server verifies JPEG/PNG/WebP magic bytes,
+4 MB cap, stored as background.<ext>, served auth-only, CSS cover/center),
+background dim slider, accent color swatches, CSV export, database
+backup download, and change password (verifies current, rate-limited,
+logs out all devices). Settings are shared by both phones.
+
+v2.6 performance: gzip for page/JSON (page ~18 KB -> ~5 KB), single
+/api/bootstrap call instead of four on load, HTTP/1.1 keep-alive.
+Helps most on slow Tailscale relay/cellular paths.
+
+v2.7 layout: item action buttons (Edit/Need/Used up) moved to their own
+row so item names no longer squeeze vertically on phones.
+
+v2.8: background photo is cacheable (ETag + private 1-day cache,
+versioned URL) instead of re-downloading on every page load; client
+disconnect tracebacks suppressed.
