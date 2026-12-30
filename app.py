@@ -129,7 +129,7 @@ def _valid_cookie(header):
         if name == "fridge_auth":
             exp, _, tok = value.partition(".")
             if exp.isdigit() and int(exp) > time.time():
-                return hmac.compare_digest(tok, _token(int(exp)))
+                return hmac.compare_digest(tok.encode(errors="ignore"), _token(int(exp)).encode())
     return False
 
 
@@ -289,7 +289,7 @@ def _parse_preset(d):
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b7285">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -327,7 +327,9 @@ PAGE = """<!doctype html>
   .row>*{flex:1;min-width:90px}
   .row .wide{flex:2.2}
   button{background:var(--accent);color:#fff;border:0;font-weight:600;cursor:pointer}
-  button.ghost{background:var(--soft);color:var(--accent)}
+  button.ghost{background:var(--soft);color:var(--accent);border:1px solid var(--accent)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) button.ghost{color:#7dd3fc;border-color:#7dd3fc}}
+  :root[data-theme="dark"] button.ghost{color:#7dd3fc;border-color:#7dd3fc}
   button.danger{background:#e03131}
   .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
   .actions{display:flex;gap:8px;width:100%;justify-content:flex-end}
@@ -361,8 +363,10 @@ PAGE = """<!doctype html>
   .urgent-pill.on-exp{background:#dc2626;color:#fff}
   .urgent-pill.on-soon{background:#d9480f;color:#fff}
   .tabs button{flex:1;background:var(--soft);color:var(--accent)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tabs button:not(.on){color:#7dd3fc}}
+  :root[data-theme="dark"] .tabs button:not(.on){color:#7dd3fc}
   .tabs button.on{background:var(--accent);color:#fff}
-  .subtabs{display:flex;background:rgba(255,255,255,.75);border-radius:12px;padding:4px;margin-bottom:12px}
+  .subtabs{display:flex;background:var(--card);border-radius:12px;padding:4px;margin-bottom:12px}
   .subtabs button{flex:1;background:transparent;color:#475569;border-radius:9px;padding:9px}
   .subtabs button.on{background:var(--accent);color:#fff}
   .preset{flex:0 0 auto;font-size:15px;padding:8px 12px;border-radius:999px;background:#fff7e6;color:#8a5a00;border:1px solid #f2d492;font-weight:600}
@@ -380,7 +384,7 @@ PAGE = """<!doctype html>
     padding:1px 7px;margin-left:6px;vertical-align:2px}
   .cooked-badge{background:#f97316;color:#fff;font-size:11px;border-radius:8px;
     padding:1px 7px;margin-left:6px;vertical-align:2px}
-  #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:50;
+  #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(92px + env(safe-area-inset-bottom));z-index:50;
     background:#1e293b;color:#fff;border-radius:14px;padding:12px 16px;display:none;
     gap:14px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:92vw}
   #toast button{background:#38bdf8;border:none;color:#082f49;font-weight:700;
@@ -414,7 +418,7 @@ PAGE = """<!doctype html>
     font-size:13px;background:#e0f2fe;color:#075985}
   .exp-pill.soon{background:#ffedd5;color:#c2410c}
   .exp-pill.expired{background:#fee2e2;color:#b91c1c}
-  #expiry{border:2px solid #f59e0b;background:#fffbeb;font-weight:700}
+  #expiry{border:2px solid #f59e0b;background:#fffbeb;color:#17212b;font-weight:700}
   .item.expired-item{background:rgba(220,38,38,.12);border:2px solid #dc2626;
     border-radius:12px;padding:6px;animation:deadPulse 1.6s ease-in-out infinite}
   @keyframes deadPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.0)}
@@ -424,7 +428,7 @@ PAGE = """<!doctype html>
   @media (prefers-reduced-motion:reduce){.item.expired-item{animation:none}}
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
-    align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
+    align-items:center;justify-content:center;font-size:26px;background:var(--soft)}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -991,7 +995,7 @@ const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗']
 function itemIcon(i){
   if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
   const n=i.name.toLowerCase();
-  const hit=EMOJI.find(([re])=>new RegExp('\\b(?:'+re.source+')s?\\b').test(n));
+  const hit=EMOJI.find(([re])=>new RegExp('(^|[^\\p{L}\\p{M}\\p{N}])(?:'+re.source+')s?(?![\\p{L}\\p{M}\\p{N}])','u').test(n));
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
 }
 let pendingPhoto=null;
@@ -1528,7 +1532,7 @@ loadAll();
 
 LOGIN_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Fridge Tracker — Login</title>
 <style>
   :root{--accent:#0b7285}
@@ -2092,7 +2096,7 @@ def _canonical_for(name):
             return row[0]
     except Exception:
         return norm
-    canonical = norm
+    canonical = None
     key = _gemini_key()
     if key:
         prompt = (
@@ -2124,15 +2128,17 @@ def _canonical_for(name):
                 canonical = got
         except Exception:
             pass
-    try:
-        with db() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO canonical_map (name_norm, canonical) "
-                "VALUES (?,?)", (norm, canonical))
-            conn.commit()
-    except Exception:
-        pass
-    return canonical
+    if canonical:
+        try:
+            with db() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO canonical_map (name_norm, canonical) "
+                    "VALUES (?,?)", (norm, canonical))
+                conn.commit()
+        except Exception:
+            pass
+        return canonical
+    return norm  # failure: do not cache, retry next time
 
 
 def _generate_icon(name):
@@ -2166,7 +2172,7 @@ def _generate_icon(name):
                 if len(img) > 2_000_000 or not _image_ok(img):
                     return None
                 os.makedirs(ICON_DIR, exist_ok=True)
-                tmp = path + f".tmp{os.getpid()}"
+                tmp = path + f".tmp{os.getpid()}-{threading.get_ident()}"
                 with open(tmp, "wb") as f:
                     f.write(img)
                 os.replace(tmp, path)
@@ -2176,37 +2182,78 @@ def _generate_icon(name):
     return None
 
 
-def _maybe_ai_icon(item_id, name):
-    """Background: give a photo-less item a generated icon (cached by name)."""
-    def work():
-        with _icon_lock:
-            if name.lower() in _icon_generating:
+import queue as _queue
+_icon_queue = _queue.Queue(maxsize=200)
+_icon_worker_started = False
+_icon_daily = {"day": "", "count": 0}
+ICON_DAILY_CAP = int(os.environ.get("FRIDGE_ICON_DAILY_CAP", "30"))
+
+
+def _icon_work(item_id, name):
+    try:
+        canonical = _canonical_for(name)
+        with db() as conn:
+            exists = conn.execute("SELECT photo FROM items WHERE id=?",
+                                  (item_id,)).fetchone()
+            if not exists:
                 return
-            _icon_generating.add(name.lower())
-        try:
-            canonical = _canonical_for(name)
-            with db() as conn:
-                conn.execute("UPDATE items SET canonical=? WHERE id=?",
-                             (canonical, item_id))
-                conn.commit()
-            cached = _generate_icon(canonical)
-            if not cached:
-                return
-            dest = os.path.join(HERE, f"item-{item_id}.jpg")
-            if os.path.exists(dest):
-                return
-            with open(cached, "rb") as fsrc, open(dest, "wb") as fdst:
-                fdst.write(fsrc.read())
-            with db() as conn:
-                conn.execute("UPDATE items SET photo=? WHERE id=? AND photo=0",
-                             (int(time.time()), item_id))
-                conn.commit()
-        except Exception:
-            pass
-        finally:
+            conn.execute("UPDATE items SET canonical=? WHERE id=?",
+                         (canonical, item_id))
+            conn.commit()
+            has_photo = exists[0]
+        if has_photo:
+            return
+        # daily cap on paid generations (cache hits are free)
+        if not os.path.exists(_icon_cache_path(canonical)):
+            today = _today().isoformat()
             with _icon_lock:
-                _icon_generating.discard(name.lower())
-    threading.Thread(target=work, daemon=True).start()
+                if _icon_daily["day"] != today:
+                    _icon_daily.update(day=today, count=0)
+                if _icon_daily["count"] >= ICON_DAILY_CAP:
+                    return
+                _icon_daily["count"] += 1
+        cached = _generate_icon(canonical)
+        if not cached:
+            return
+        dest = os.path.join(HERE, f"item-{item_id}.jpg")
+        if os.path.exists(dest):
+            return
+        tmp = dest + f".tmp{threading.get_ident()}"
+        with open(cached, "rb") as fsrc, open(tmp, "wb") as fdst:
+            fdst.write(fsrc.read())
+        with db() as conn:
+            row = conn.execute("SELECT photo FROM items WHERE id=?",
+                               (item_id,)).fetchone()
+            if not row or row[0]:
+                os.remove(tmp)
+                return
+            os.replace(tmp, dest)
+            conn.execute("UPDATE items SET photo=? WHERE id=? AND photo=0",
+                         (int(time.time()), item_id))
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _icon_worker():
+    while True:
+        item_id, name = _icon_queue.get()
+        try:
+            _icon_work(item_id, name)
+        finally:
+            _icon_queue.task_done()
+
+
+def _maybe_ai_icon(item_id, name):
+    global _icon_worker_started
+    with _icon_lock:
+        if not _icon_worker_started:
+            _icon_worker_started = True
+            threading.Thread(target=_icon_worker, daemon=True).start()
+    try:
+        _icon_queue.put_nowait((item_id, name))
+    except _queue.Full:
+        pass
 
 
 RECEIPT_AI_PROMPT = (
@@ -2284,19 +2331,19 @@ def _check_staples():
     """Auto-add staples at/below minimum to shopping list."""
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        totals = {}
+        by_name, by_canon = {}, {}
         for r in conn.execute(
                 "SELECT name, canonical, COALESCE(SUM(qty),0) FROM items "
                 "GROUP BY name COLLATE NOCASE, canonical"):
-            totals[r[0].lower()] = totals.get(r[0].lower(), 0) + r[2]
+            by_name[r[0].lower()] = by_name.get(r[0].lower(), 0) + r[2]
             if r[1]:
-                totals[r[1]] = totals.get(r[1], 0) + r[2]
+                by_canon[r[1]] = by_canon.get(r[1], 0) + r[2]
         in_list = {r[0].lower() for r in conn.execute("SELECT name FROM shopping")}
         for st in conn.execute("SELECT * FROM staples").fetchall():
             _canon = conn.execute(
                 "SELECT canonical FROM canonical_map WHERE name_norm=?",
                 (_norm_name(st["name"]),)).fetchone()
-            _total = totals.get(_canon[0], 0) if _canon else totals.get(st["name"].lower(), 0)
+            _total = by_canon.get(_canon[0], 0) if _canon else by_name.get(st["name"].lower(), 0)
             if _total <= st["min_qty"]:
                 if st["name"].lower() not in in_list:
                     conn.execute(
@@ -2398,6 +2445,16 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._sem.release()
 
 
+def _valid_date(s):
+    if not isinstance(s, str) or len(s) != 10:
+        return False
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
 def _history_rows(qs):
     """Filtered/sorted history rows from query params (validated)."""
     def one(k):
@@ -2435,9 +2492,18 @@ def _xlsx_bytes(rows):
     cols = ["name", "canonical", "qty", "unit", "location", "expiry",
             "added", "removed", "reason", "wasted"]
     def cell(ref, val):
+        if val is None:
+            val = ""
         if isinstance(val, (int, float)):
-            return f'<c r="{ref}"><v>{val}</v></c>'
-        return f'<c r="{ref}" t="inlineStr"><is><t>{xesc(str(val))}</t></is></c>'
+            if isinstance(val, float) and not math.isfinite(val):
+                val = ""
+            else:
+                return f'<c r="{ref}"><v>{val}</v></c>'
+        text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(val))
+        if text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+            text = "'" + text
+        return (f'<c r="{ref}" t="inlineStr"><is>'
+                f'<t xml:space="preserve">{xesc(text)}</t></is></c>')
     def colname(i):
         n = ""
         i += 1
@@ -2709,6 +2775,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             self._send(200, "text/html; charset=utf-8", PAGE.encode())
         elif path == "/api/push/key":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             try:
                 _, pub = _vapid_keys()
                 self._json({"key": pub})
@@ -2787,9 +2855,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
             body = _xlsx_bytes(_history_rows(qs))
-            self._send(200, body,
+            self._send(200,
                        "application/vnd.openxmlformats-officedocument."
-                       "spreadsheetml.sheet",
+                       "spreadsheetml.sheet", body,
                        {"Content-Disposition":
                         'attachment; filename="consumption-history.xlsx"'})
         elif path == "/api/history":
@@ -3132,6 +3200,8 @@ class Handler(BaseHTTPRequestHandler):
                             "ON CONFLICT(original) DO UPDATE SET display=excluded.display",
                             (original[:100], row[0]))
                 conn.commit()
+            for _iid, (_row, _e) in zip(ids, rows):
+                _maybe_ai_icon(_iid, _row[0])
             return self._json({"ids": ids, "count": len(ids), "skipped": skipped}, 201)
         if path == "/api/push/subscribe":
             if not self._cookie_authed():
@@ -3144,7 +3214,7 @@ class Handler(BaseHTTPRequestHandler):
             p256dh = str(keys.get("p256dh") or "")
             auth = str(keys.get("auth") or "")
             host = (urlparse(endpoint).hostname or "").lower()
-            allowed = host.endswith((".push.apple.com", ".googleapis.com",
+            allowed = host.endswith((".push.apple.com",
                                       ".push.services.mozilla.com",
                                       ".notify.windows.com")) or host in (
                 "web.push.apple.com", "fcm.googleapis.com")
@@ -3165,6 +3235,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
             return self._json({"ok": True}, 201)
         if path == "/api/notify/test":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             try:
                 sent = _notify_expiring(force=True)
             except ImportError:
