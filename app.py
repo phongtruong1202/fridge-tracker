@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.26"
-APP_UPDATED = "2026-12-30 00:25 PST"
+APP_VERSION = "5.27"
+APP_UPDATED = "2026-12-30 00:28 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -502,6 +502,8 @@ PAGE = """<!doctype html>
     border-radius:999px;padding:14px 34px;font-size:18px;font-weight:700;cursor:pointer;
     box-shadow:0 4px 18px rgba(0,0,0,.45)}
   #doors.open #doors-open{opacity:0;pointer-events:none;transition:opacity .2s}
+  .magnet{position:absolute;width:26%;aspect-ratio:1;object-fit:cover;background:#fff;
+    padding:4px 4px 14px;border-radius:3px;box-shadow:0 3px 10px rgba(0,0,0,.45);z-index:1}
 </style></head><body>
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
@@ -705,6 +707,8 @@ PAGE = """<!doctype html>
           <button class="ghost" onclick="document.getElementById('doorfile').click()">🚪 Fridge door photo</button>
         </div>
         <input id="doorfile" type="file" accept="image/*" style="display:none" onchange="uploadDoor(this)">
+        <p style="margin:10px 0 4px">🧲 Door magnet photos (small, fast-loading):</p>
+        <div class="row" id="magnet-slots"></div>
       </div>
       <div class="setting">
         <h3>Background dim</h3>
@@ -886,6 +890,12 @@ document.querySelectorAll('#view-set .setting').forEach(sec=>{
 });
 }
 initSettingsUI();
+try{
+  const ms=document.getElementById('magnet-slots');
+  if(ms) ms.innerHTML=[0,1,2,3,4,5].map(i=>
+    `<button class="ghost" onclick="document.getElementById('magnetfile${i}').click()">🧲 ${i+1}</button>`+
+    `<input id="magnetfile${i}" type="file" accept="image/*" style="display:none" onchange="uploadMagnet(this,${i})">`).join('');
+}catch(e){}
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
@@ -902,6 +912,7 @@ async function loadSettings(){
   if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
   if(st.has_door) applyDoorPhoto(st.door_version);
+  renderMagnets(st.magnets);
 }
 async function uploadBg(input){
   const file=input.files[0]; if(!file) return;
@@ -1068,6 +1079,35 @@ function renderUrgent(){
     ((exp||soon)&&urgentFilter?`<button class="urgent-pill" onclick="setUrgent('')">✕ Clear filter</button>`:'');
 }
 
+const MAGNET_POS=[[8,12,-4],[58,10,3],[14,42,2],[62,40,-3],[10,68,3],[56,66,-2]];
+function renderMagnets(list){
+  document.querySelectorAll('#doors .magnet').forEach(m=>m.remove());
+  const doors=document.getElementById('doors'); if(!doors) return;
+  (list||[]).forEach(m=>{
+    const pos=MAGNET_POS[m.slot%6];
+    const img=document.createElement('img');
+    img.className='magnet'; img.src=`/magnet/${m.slot}?v=${m.v}`;
+    img.style.left=pos[0]+'%'; img.style.top=pos[1]+'%';
+    img.style.transform=`rotate(${pos[2]}deg)`;
+    doors.appendChild(img);
+  });
+}
+async function uploadMagnet(input,slot){
+  const file=input.files[0]; if(!file) return;
+  const img=new Image();
+  img.onload=()=>{
+    const max=480, scale=Math.min(1,max/Math.max(img.width,img.height));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+    canvas.toBlob(async blob=>{
+      const r=await fetch('/api/magnet/'+slot,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
+      if(r.ok){alert('Magnet photo saved. Reopen the app to see it on the door.');}
+      else alert('Upload failed.');
+    },'image/jpeg',0.8);
+  };
+  img.src=URL.createObjectURL(file);
+}
 function applyDoorPhoto(v){
   document.querySelectorAll('#doors .door').forEach((d,i)=>{
     d.style.backgroundImage=`url(/door-photo?v=${v||0})`;
@@ -1134,6 +1174,7 @@ function applySettings(st){
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
   if(st.has_door) applyDoorPhoto(st.door_version);
+  renderMagnets(st.magnets);
 }
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
@@ -1771,6 +1812,15 @@ def _bg_path():
 # ---------- Web Push (VAPID + aes128gcm), needs python3-cryptography ----------
 def _b64u(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _magnet_list():
+    out = []
+    for i in range(6):
+        path = os.path.join(HERE, f"magnet-{i}.jpg")
+        if os.path.exists(path):
+            out.append({"slot": i, "v": int(os.path.getmtime(path))})
+    return out
 
 
 def _door_path():
@@ -3054,6 +3104,7 @@ class Handler(BaseHTTPRequestHandler):
             door = _door_path()
             settings["has_door"] = door is not None
             settings["door_version"] = int(os.path.getmtime(door)) if door else 0
+            settings["magnets"] = _magnet_list()
             with db() as conn:
                 staples = [dict(r) for r in conn.execute(
                     "SELECT * FROM staples ORDER BY name COLLATE NOCASE")]
@@ -3071,6 +3122,7 @@ class Handler(BaseHTTPRequestHandler):
             door = _door_path()
             out["has_door"] = door is not None
             out["door_version"] = int(os.path.getmtime(door)) if door else 0
+            out["magnets"] = _magnet_list()
             self._json(out)
         elif path == "/background":
             bg = _bg_path()
@@ -3100,6 +3152,19 @@ class Handler(BaseHTTPRequestHandler):
             ctype = {".jpg": "image/jpeg", ".png": "image/png",
                      ".webp": "image/webp"}[os.path.splitext(door)[1]]
             self._headers(200, ctype, len(body),
+                          {"Cache-Control": "private, max-age=86400"})
+            self.wfile.write(body)
+        elif path.startswith("/magnet/"):
+            try:
+                slot = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._json({"error": "not found"}, 404)
+            fpath = os.path.join(HERE, f"magnet-{slot}.jpg")
+            if slot < 0 or slot > 5 or not os.path.exists(fpath):
+                return self._json({"error": "not found"}, 404)
+            with open(fpath, "rb") as f:
+                body = f.read()
+            self._headers(200, "image/jpeg", len(body),
                           {"Cache-Control": "private, max-age=86400"})
             self.wfile.write(body)
         elif path == "/api/history.xlsx":
@@ -3540,7 +3605,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
                 conn.commit()
             return self._json({"ok": True, "saved": allowed})
-        if path in ("/api/background", "/api/door-photo"):
+        if path in ("/api/background", "/api/door-photo") or path.startswith("/api/magnet/"):
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
             try:
@@ -3560,7 +3625,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "not a JPEG, PNG, or WebP image"}, 400)
             if not _image_ok(data):
                 return self._json({"error": "image dimensions unreasonable"}, 400)
-            stem = "door" if path == "/api/door-photo" else "background"
+            if path.startswith("/api/magnet/"):
+                try:
+                    slot = int(path.rsplit("/", 1)[1])
+                except ValueError:
+                    return self._json({"error": "bad slot"}, 400)
+                if slot < 0 or slot > 5:
+                    return self._json({"error": "bad slot"}, 400)
+                stem = f"magnet-{slot}"
+            else:
+                stem = "door" if path == "/api/door-photo" else "background"
             for old_ext in BG_EXTS:
                 old = os.path.join(HERE, stem + old_ext)
                 if os.path.exists(old):
