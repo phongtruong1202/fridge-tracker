@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.10"
-APP_UPDATED = "2026-12-29 22:52 PST"
+APP_VERSION = "5.11"
+APP_UPDATED = "2026-12-29 22:55 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -351,7 +351,9 @@ PAGE = """<!doctype html>
   .empty{color:var(--muted);text-align:center;padding:18px 0}
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
   .chips span{font-size:13px;color:var(--muted);margin-right:2px}
-  .chip{flex:0 0 auto;font-size:14px;padding:6px 12px;border-radius:999px;background:var(--soft);color:var(--accent);font-weight:600}
+  .chip{flex:0 0 auto;font-size:14px;padding:6px 12px;border-radius:999px;background:var(--soft);color:#0b7285;font-weight:600}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .chip{color:#7dd3fc}}
+  :root[data-theme="dark"] .chip{color:#7dd3fc}
   .chip.clear{background:#f1f5f9;color:#475569}
   #search{width:100%;box-sizing:border-box;margin-bottom:12px}
   .tabs{position:fixed;left:0;right:0;bottom:0;z-index:40;display:flex;gap:8px;
