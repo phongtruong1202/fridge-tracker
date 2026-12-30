@@ -100,3 +100,20 @@ row so item names no longer squeeze vertically on phones.
 v2.8: background photo is cacheable (ETag + private 1-day cache,
 versioned URL) instead of re-downloading on every page load; client
 disconnect tracebacks suppressed.
+
+v2.9 PWA + Web Push: installable Home Screen app (manifest, icons,
+service worker) and expiry push notifications (VAPID + aes128gcm,
+daily check after 8am for items expiring within 2 days, test button in
+Settings). Requires HTTPS (use Tailscale Serve) and
+python3-cryptography on the Pi: sudo apt install -y python3-cryptography
+VAPID private key is generated on the Pi as vapid_private.pem (600).
+
+v3.0 receipt import: paste receipt text (iPhone Live Text), server
+parses departments/prices/quantities, review screen with editable
+names/quantities and checkboxes, confirm batch-adds. Renames are
+learned (learned_names table) and applied to future receipts.
+
+v3.1 unit dropdown (common units; quick-add/edit still auto-fill, unknown
+units added dynamically) and description auto-parse on name blur:
+"2 lb ground beef", "two pounds of ground beef" (dictation), "eggs 12 pcs",
+"3x tofu", "milk 1 gallon expires in 5 days" fill name/qty/unit/expiry.

@@ -13,11 +13,17 @@ Auth: set FRIDGE_PASSWORD env var, or put the password in password.txt
 next to this file (chmod 600). Without a password, auth is OFF and anyone
 on the LAN can use the app -- set one before enabling remote access.
 """
+import base64
 import gzip
+import struct
+import threading
+import urllib.request
+import zlib
 import hashlib
 import hmac
 import json
 import math
+import re
 import os
 import time
 import sqlite3
@@ -145,6 +151,20 @@ def db():
         )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS push_subs (
+            endpoint TEXT PRIMARY KEY,
+            p256dh TEXT NOT NULL,
+            auth TEXT NOT NULL,
+            created TEXT NOT NULL DEFAULT ''
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS learned_names (
+            original TEXT PRIMARY KEY COLLATE NOCASE,
+            display TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL DEFAULT ''
@@ -186,6 +206,11 @@ def _parse_preset(d):
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b7285">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Fridge Tracker</title>
 <style>
   :root{--accent:#0b7285;--dim:0.55}
@@ -248,9 +273,31 @@ PAGE = """<!doctype html>
   </div>
   <div class="card">
     <div class="row">
-      <input id="name" class="wide" placeholder="Item name (e.g. Eggs)" autocomplete="off">
+      <input id="name" class="wide" placeholder="Item name — try: 2 lb ground beef" autocomplete="off" onblur="autoParseName()">
       <input id="qty" type="number" min="0" step="any" value="1" aria-label="Quantity">
-      <input id="unit" placeholder="Unit (pcs, L…)" autocomplete="off">
+      <select id="unit">
+        <option value="">— unit —</option>
+        <option value="Pcs">Pcs</option>
+        <option value="pack">pack</option>
+        <option value="bag">bag</option>
+        <option value="box">box</option>
+        <option value="bottle">bottle</option>
+        <option value="can">can</option>
+        <option value="jar">jar</option>
+        <option value="carton">carton</option>
+        <option value="tray">tray</option>
+        <option value="tub">tub</option>
+        <option value="loaf">loaf</option>
+        <option value="bunch">bunch</option>
+        <option value="dozen">dozen</option>
+        <option value="lb">lb</option>
+        <option value="oz">oz</option>
+        <option value="kg">kg</option>
+        <option value="g">g</option>
+        <option value="ml">ml</option>
+        <option value="L">L</option>
+        <option value="gallon">gallon</option>
+      </select>
     </div>
     <div class="row" style="margin-top:8px">
       <select id="location"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option></select>
@@ -266,6 +313,22 @@ PAGE = """<!doctype html>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
       <button type="button" class="chip" onclick="savePreset()">★ Save as quick-add</button>
       <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <button class="ghost" onclick="toggleReceipt()">🧾 Import receipt</button>
+    </div>
+    <div id="receipt-box" style="display:none;margin-top:10px">
+      <p style="color:#64748b;font-size:14px;margin:0 0 8px">
+        Photograph the receipt, use iPhone Live Text to copy it, paste here.
+        Review every line before adding — expiry is a suggestion.</p>
+      <textarea id="receipt-text" rows="6" style="width:100%;box-sizing:border-box;font-size:15px;padding:10px;border-radius:10px;border:1px solid #cbd5e1"
+        placeholder="Paste receipt text here…"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button onclick="parseReceipt()">Parse</button>
+      </div>
+      <div id="receipt-review"></div>
     </div>
   </div>
   <input id="search" placeholder="Search items…" oninput="render()">
@@ -307,6 +370,14 @@ PAGE = """<!doctype html>
         <div class="row">
           <button class="ghost" onclick="location.href='/api/export.csv'">Export CSV</button>
           <button class="ghost" onclick="location.href='/api/backup.db'">Backup database</button>
+        </div>
+      </div>
+      <div class="setting">
+        <h3>Expiry notifications</h3>
+        <p id="push-status">Daily alert when items expire within 2 days. On iPhone, open this app from its Home Screen icon first.</p>
+        <div class="row">
+          <button onclick="enablePush()">Enable notifications</button>
+          <button class="ghost" onclick="testPush()">Send test</button>
         </div>
       </div>
       <div class="setting">
@@ -390,11 +461,23 @@ function renderPresets(){
   document.getElementById('presets').innerHTML='<span>Quick-add:</span>'+presets.map(p=>
     `<button type="button" class="preset" onclick="fillPreset(${p.id})">${esc(p.name)}<span class="x" onclick="event.stopPropagation();delPreset(${p.id})">×</span></button>`).join('');
 }
+function setUnit(u){
+  const sel=document.getElementById('unit');
+  const norm={'pcs':'Pcs','pc':'Pcs','piece':'Pcs','pieces':'Pcs','l':'L','liter':'L',
+    'liters':'L','litre':'L','lbs':'lb','pound':'lb','pounds':'lb','ounce':'oz',
+    'ounces':'oz','packs':'pack','bags':'bag','boxes':'box','bottles':'bottle',
+    'cans':'can','jars':'jar','cartons':'carton','gallons':'gallon'};
+  let v=(u||'').trim(); v=norm[v.toLowerCase()]||v;
+  if(v && ![...sel.options].some(o=>o.value===v)){
+    const o=document.createElement('option');o.value=v;o.textContent=v;sel.appendChild(o);
+  }
+  sel.value=v;
+}
 function fillPreset(id){
   const p=presets.find(x=>x.id===id); if(!p) return;
   document.getElementById('name').value=p.name;
   document.getElementById('qty').value=p.qty;
-  document.getElementById('unit').value=p.unit;
+  setUnit(p.unit);
   document.getElementById('location').value=['Fridge','Freezer','Door','Pantry'].includes(p.location)?p.location:'Fridge';
   setExpiry(p.expiry_days||0);
   document.getElementById('name').focus();
@@ -501,7 +584,7 @@ function edit(id){
   editingId=id;
   document.getElementById('name').value=i.name;
   document.getElementById('qty').value=i.qty;
-  document.getElementById('unit').value=i.unit;
+  setUnit(i.unit);
   document.getElementById('location').value=['Fridge','Freezer','Door','Pantry'].includes(i.location)?i.location:'Fridge';
   document.getElementById('expiry').value=i.expiry||'';
   document.getElementById('addbtn').textContent='Save changes';
@@ -513,7 +596,7 @@ function cancelEdit(){
   editingId=null;
   document.getElementById('name').value='';
   document.getElementById('qty').value='1';
-  document.getElementById('unit').value='';
+  setUnit('');
   document.getElementById('expiry').value='';
   document.getElementById('addbtn').textContent='Add';
   document.getElementById('canceledit').style.display='none';
@@ -536,7 +619,7 @@ async function add(){
   }
   document.getElementById('name').value='';
   document.getElementById('qty').value='1';
-  document.getElementById('unit').value='';
+  setUnit('');
   document.getElementById('expiry').value='';
   load();
 }
@@ -550,6 +633,131 @@ async function used(id){
   load();
 }
 document.getElementById('name').addEventListener('keydown',e=>{if(e.key==='Enter')add();});
+async function enablePush(){
+  const st=document.getElementById('push-status');
+  if(!('serviceWorker' in navigator) || !('PushManager' in window)){
+    st.textContent='Push is not available here. On iPhone: Share → Add to Home Screen, open from that icon, then try again.';
+    return;
+  }
+  try{
+    const perm=await Notification.requestPermission();
+    if(perm!=='granted'){st.textContent='Notification permission was not granted.';return;}
+    const reg=await navigator.serviceWorker.ready;
+    const r=await fetch('/api/push/key'); const d=await r.json();
+    if(!d.key){st.textContent=d.error||'Push not configured on the Pi yet.';return;}
+    const sub=await reg.pushManager.subscribe({userVisibleOnly:true,
+      applicationServerKey:urlB64ToUint8(d.key)});
+    await fetch('/api/push/subscribe',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(sub)});
+    st.textContent='Notifications enabled on this device.';
+  }catch(e){st.textContent='Could not enable: '+e.message;}
+}
+function urlB64ToUint8(s){
+  const pad='='.repeat((4-s.length%4)%4);
+  const raw=atob((s+pad).replace(/-/g,'+').replace(/_/g,'/'));
+  return Uint8Array.from([...raw].map(c=>c.charCodeAt(0)));
+}
+async function testPush(){
+  const r=await fetch('/api/notify/test',{method:'POST'});
+  const d=await r.json().catch(()=>({}));
+  alert(r.ok ? ('Test sent to '+d.sent+' device(s).') : (d.error||'Test failed.'));
+}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}
+
+const NUM_WORDS={a:1,an:1,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,
+  eight:8,nine:9,ten:10,eleven:11,twelve:12,half:0.5};
+const UNIT_WORDS={pcs:'Pcs',pc:'Pcs',piece:'Pcs',pieces:'Pcs',pack:'pack',packs:'pack',
+  bag:'bag',bags:'bag',box:'box',boxes:'box',bottle:'bottle',bottles:'bottle',
+  can:'can',cans:'can',jar:'jar',jars:'jar',carton:'carton',cartons:'carton',
+  tray:'tray',trays:'tray',tub:'tub',tubs:'tub',loaf:'loaf',loaves:'loaf',
+  bunch:'bunch',bunches:'bunch',dozen:'dozen',lb:'lb',lbs:'lb',pound:'lb',
+  pounds:'lb',oz:'oz',ounce:'oz',ounces:'oz',kg:'kg',kilo:'kg',kilos:'kg',
+  g:'g',gram:'g',grams:'g',ml:'ml',l:'L',liter:'L',liters:'L',litre:'L',
+  gallon:'gallon',gallons:'gallon'};
+function parseDescription(text){
+  let t=' '+text.trim().toLowerCase()+' ';
+  let qty=null, unit='', expiryDays=null;
+  let m=t.match(/\\b(?:expires?|good for|use within|within)\\s+(?:in\\s+)?(\\d+|one|two|three|four|five|six|seven|a)\\s+(day|days|week|weeks|month|months)\\b/);
+  if(m){
+    const n=NUM_WORDS[m[1]]??parseFloat(m[1]);
+    expiryDays=n*(m[2].startsWith('week')?7:m[2].startsWith('month')?30:1);
+    t=t.replace(m[0],' ');
+  }
+  const unitAlt=Object.keys(UNIT_WORDS).sort((a,b)=>b.length-a.length).join('|');
+  const numAlt='\\\\d+(?:\\\\.\\\\d+)?|'+Object.keys(NUM_WORDS).join('|');
+  m=t.match(new RegExp('\\\\b('+numAlt+')\\\\s*(?:x\\\\s*)?('+unitAlt+')\\\\b'));
+  if(m){
+    qty=NUM_WORDS[m[1]]??parseFloat(m[1]);
+    unit=UNIT_WORDS[m[2]];
+    t=t.replace(m[0],' ');
+  }else{
+    m=t.match(new RegExp('\\\\b('+numAlt+')\\\\s*x\\\\b'));
+    if(m){qty=NUM_WORDS[m[1]]??parseFloat(m[1]);t=t.replace(m[0],' ');}
+  }
+  let name=t.replace(/\\s+/g,' ').trim()
+    .replace(/^(of|the)\\s+/,'').replace(/\\s+(of|the)$/,'');
+  name=name.replace(/\\b\\w/g,c=>c.toUpperCase());
+  return {name,qty,unit,expiryDays,
+          changed: qty!==null||unit!==''||expiryDays!==null};
+}
+function autoParseName(){
+  const el=document.getElementById('name');
+  const r=parseDescription(el.value);
+  if(!r.changed||!r.name) return;
+  el.value=r.name;
+  if(r.qty!==null) document.getElementById('qty').value=r.qty;
+  if(r.unit) setUnit(r.unit);
+  if(r.expiryDays!==null) setExpiry(r.expiryDays);
+}
+let receiptItems=[];
+function toggleReceipt(){
+  const b=document.getElementById('receipt-box');
+  b.style.display=b.style.display==='none'?'':'none';
+}
+async function parseReceipt(){
+  const text=document.getElementById('receipt-text').value;
+  const r=await fetch('/api/receipt/parse',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
+  const d=await r.json();
+  receiptItems=d.items||[];
+  renderReceiptReview();
+}
+function renderReceiptReview(){
+  const el=document.getElementById('receipt-review');
+  if(!receiptItems.length){el.innerHTML='<div class="empty">No items found in that text.</div>';return;}
+  el.innerHTML=receiptItems.map((it,i)=>`
+    <div class="item">
+      <input type="checkbox" id="rc-on-${i}" checked style="width:22px;height:22px;flex:0 0 22px">
+      <div class="grow">
+        <input id="rc-name-${i}" value="${esc(it.name)}" style="width:100%;box-sizing:border-box">
+        <div class="meta">${esc(it.location)} · expiry +${it.expiry_days}d · $${it.price.toFixed(2)}</div>
+      </div>
+      <input id="rc-qty-${i}" type="number" step="any" min="0" value="${it.qty}" style="width:70px;flex:0 0 70px">
+    </div>`).join('')+
+    `<div class="row" style="margin-top:10px">
+       <button onclick="confirmReceipt()">Add selected to inventory</button>
+     </div>`;
+}
+async function confirmReceipt(){
+  const chosen=[];
+  receiptItems.forEach((it,i)=>{
+    if(!document.getElementById('rc-on-'+i).checked) return;
+    const d=new Date(); d.setDate(d.getDate()+(it.expiry_days||0));
+    const exp=it.expiry_days?d.toISOString().slice(0,10):'';
+    chosen.push({name:document.getElementById('rc-name-'+i).value.trim(),
+      qty:parseFloat(document.getElementById('rc-qty-'+i).value)||1,
+      unit:it.unit,location:it.location,expiry:exp,
+      original:it.original||it.name});
+  });
+  if(!chosen.length){alert('Nothing selected.');return;}
+  const r=await fetch('/api/receipt/confirm',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({items:chosen})});
+  const d=await r.json();
+  alert('Added '+d.count+' item(s)'+(d.skipped?', skipped '+d.skipped:'')+'.');
+  document.getElementById('receipt-review').innerHTML='';
+  document.getElementById('receipt-text').value='';
+  load();
+}
 loadAll();
 </script></body></html>"""
 
@@ -587,6 +795,271 @@ def _bg_path():
         if os.path.exists(path):
             return path
     return None
+
+
+
+# ---------- Web Push (VAPID + aes128gcm), needs python3-cryptography ----------
+def _b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _b64u_dec(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _vapid_keys():
+    """Load or create the VAPID keypair. Returns (private_key, public_b64u)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    path = os.path.join(HERE, "vapid_private.pem")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), password=None)
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+        pem = key.private_bytes(serialization.Encoding.PEM,
+                                serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(pem)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    pub = key.public_key().public_numbers()
+    raw = b"\x04" + pub.x.to_bytes(32, "big") + pub.y.to_bytes(32, "big")
+    return key, _b64u(raw)
+
+
+def _send_push(sub, payload):
+    """Send one encrypted push. Returns HTTP status; raises on crypto errors."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from urllib.parse import urlparse as _up
+
+    endpoint = sub["endpoint"]
+    ua_public = _b64u_dec(sub["p256dh"])
+    auth_secret = _b64u_dec(sub["auth"])
+
+    eph = ec.generate_private_key(ec.SECP256R1())
+    ua_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public)
+    shared = eph.exchange(ec.ECDH(), ua_key)
+    eph_pub = eph.public_key().public_numbers()
+    eph_raw = b"\x04" + eph_pub.x.to_bytes(32, "big") + eph_pub.y.to_bytes(32, "big")
+
+    key_info = b"WebPush: info\x00" + ua_public + eph_raw
+    ikm = HKDF(hashes.SHA256(), 32, auth_secret, key_info).derive(shared)
+    salt = os.urandom(16)
+    cek = HKDF(hashes.SHA256(), 16, salt, b"Content-Encoding: aes128gcm\x00").derive(ikm)
+    nonce = HKDF(hashes.SHA256(), 12, salt, b"Content-Encoding: nonce\x00").derive(ikm)
+    ciphertext = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+    body = salt + struct.pack("!I", 4096) + bytes([len(eph_raw)]) + eph_raw + ciphertext
+
+    vapid_key, vapid_pub = _vapid_keys()
+    origin = "{0.scheme}://{0.netloc}".format(_up(endpoint))
+    header = _b64u(json.dumps({"typ": "JWT", "alg": "ES256"}).encode())
+    claims = _b64u(json.dumps({"aud": origin, "exp": int(time.time()) + 12 * 3600,
+                                "sub": "mailto:fridge@example.com"}).encode())
+    signing_input = f"{header}.{claims}".encode()
+    der = vapid_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s_ = decode_dss_signature(der)
+    jwt = signing_input.decode() + "." + _b64u(r.to_bytes(32, "big") + s_.to_bytes(32, "big"))
+
+    req = urllib.request.Request(endpoint, data=body, method="POST", headers={
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        "TTL": "86400",
+        "Authorization": f"vapid t={jwt}, k={vapid_pub}",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def _notify_expiring(force=False):
+    """Push a summary of items expiring within 2 days. Returns count sent."""
+    today = date.today()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT name, qty, unit, expiry FROM items WHERE expiry != '' "
+            "AND expiry <= date('now', '+2 days') ORDER BY expiry").fetchall()
+        subs = [dict(r) for r in conn.execute("SELECT * FROM push_subs")]
+        last = conn.execute(
+            "SELECT value FROM settings WHERE key='last_notify_date'").fetchone()
+    if not subs:
+        return 0
+    if not force and last and last[0] == today.isoformat():
+        return 0
+    if rows:
+        lines = []
+        for r in rows[:5]:
+            when = "expired" if r["expiry"] < today.isoformat() else \
+                "today" if r["expiry"] == today.isoformat() else r["expiry"][5:]
+            lines.append(f"{r['name']} ({when})")
+        body_text = ", ".join(lines)
+        if len(rows) > 5:
+            body_text += f" +{len(rows) - 5} more"
+        title = f"🧊 {len(rows)} item(s) expiring soon"
+    elif force:
+        title, body_text = "🧊 Fridge Tracker", "Test notification — push works!"
+    else:
+        return 0
+    payload = json.dumps({"title": title, "body": body_text, "url": "/"}).encode()
+    sent = 0
+    for sub in subs:
+        try:
+            status = _send_push(sub, payload)
+        except Exception:
+            continue
+        if status in (200, 201, 202):
+            sent += 1
+        elif status in (404, 410):
+            with db() as conn:
+                conn.execute("DELETE FROM push_subs WHERE endpoint=?", (sub["endpoint"],))
+                conn.commit()
+    if sent and not force:
+        with db() as conn:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('last_notify_date', ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (today.isoformat(),))
+            conn.commit()
+    return sent
+
+
+def _notify_loop():
+    while True:
+        try:
+            now = datetime.now()
+            if now.hour >= 8:
+                _notify_expiring()
+        except Exception:
+            pass
+        time.sleep(3600)
+
+
+def _icon_png(size):
+    """Simple generated app icon: teal rounded square, white fridge."""
+    def px(x, y):
+        m = size * 0.06
+        if x < m or y < m or x > size - m or y > size - m:
+            return (11, 114, 133)
+        fx0, fx1 = size * 0.30, size * 0.70
+        fy0, fy1 = size * 0.16, size * 0.84
+        if fx0 <= x <= fx1 and fy0 <= y <= fy1:
+            if abs(y - size * 0.42) < size * 0.012:
+                return (11, 114, 133)
+            if size * 0.60 <= x <= size * 0.64 and \
+                    (size * 0.24 <= y <= size * 0.36 or size * 0.48 <= y <= size * 0.60):
+                return (11, 114, 133)
+            return (255, 255, 255)
+        return (11, 114, 133)
+    raw = b""
+    for y in range(size):
+        raw += b"\x00" + b"".join(bytes(px(x, y)) for x in range(size))
+    def chunk(tag, data):
+        c = struct.pack("!I", len(data)) + tag + data
+        return c + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+MANIFEST = json.dumps({
+    "name": "Fridge Tracker", "short_name": "Fridge",
+    "start_url": "/", "scope": "/", "display": "standalone",
+    "background_color": "#f4f6f8", "theme_color": "#0b7285",
+    "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+              {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
+}).encode()
+
+SERVICE_WORKER = b"""
+self.addEventListener('install', e => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.method !== 'GET') return;
+  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+});
+self.addEventListener('push', e => {
+  let d = {title: 'Fridge Tracker', body: 'Items expiring soon', url: '/'};
+  try { d = Object.assign(d, e.data.json()); } catch (_) {}
+  e.waitUntil(self.registration.showNotification(d.title, {
+    body: d.body, icon: '/icon-192.png', badge: '/icon-192.png',
+    data: {url: d.url || '/'}
+  }));
+});
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(clients.openWindow(e.notification.data.url || '/'));
+});
+"""
+
+
+
+# ---------- Receipt text parser ----------
+_DEPARTMENTS = {
+    "BAKERY": ("Pantry", 4), "HOT DELI": ("Fridge", 2), "DELI": ("Fridge", 3),
+    "PRODUCE": ("Fridge", 7), "MEAT": ("Fridge", 3), "SEAFOOD": ("Fridge", 2),
+    "DAIRY": ("Fridge", 10), "FROZEN": ("Freezer", 90), "GROCERY": ("Pantry", 30),
+    "GROCERY TAXABLE": ("Pantry", 30), "BEVERAGE": ("Fridge", 14),
+    "SNACKS": ("Pantry", 30), "HOUSEHOLD": ("Pantry", 0),
+}
+_SKIP_WORDS = ("COUPON", "SUBTOTAL", "TOTAL", "TAX", "CHANGE", "CASH", "VISA",
+               "MASTERCARD", "AMEX", "DEBIT", "CREDIT", "BALANCE", "SAVINGS",
+               "DISCOUNT", "PAPER SHOPPING BAG", "SHOPPING BAG", "ITEM COUNT",
+               "THANK YOU", "RECEIPT", "STORE #", "CASHIER")
+
+
+def parse_receipt(text):
+    """Parse pasted receipt text into candidate items for user review."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    items = []
+    location, expiry_days = "Fridge", 7
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        upper = line.upper()
+        if upper in _DEPARTMENTS:
+            location, expiry_days = _DEPARTMENTS[upper]
+            i += 1
+            continue
+        if any(w in upper for w in _SKIP_WORDS):
+            i += 1
+            continue
+        m = re.match(r"^(.+?)\s+\$?(-?\d+\.\d{2})\s*([FT])?$", line)
+        if not m:
+            i += 1
+            continue
+        name, price = m.group(1).strip(), float(m.group(2))
+        if price <= 0 or len(name) < 2 or not re.search(r"[A-Za-z]", name):
+            i += 1
+            continue
+        qty, unit = 1.0, ""
+        if i + 1 < len(lines):
+            qm = re.match(r"^(\d+(?:\.\d+)?)\s*@\s*\$?\d+\.\d{2}\s*(each|ea|lb|oz)?",
+                          lines[i + 1], re.IGNORECASE)
+            wm = re.match(r"^(\d+(?:\.\d+)?)\s*(lb|oz|kg|g)\s*@",
+                          lines[i + 1], re.IGNORECASE)
+            if qm:
+                qty = float(qm.group(1))
+                unit = (qm.group(2) or "").lower()
+                if unit in ("each", "ea"):
+                    unit = "Pcs"
+                i += 1
+            elif wm:
+                qty, unit = float(wm.group(1)), wm.group(2).lower()
+                i += 1
+        name = re.sub(r"\[.*$", "", name).strip(" -")
+        name = re.sub(r"\s+", " ", name).title()
+        name = name.replace("W/O", "w/o").replace("Bf ", "BF ")
+        items.append({"name": name, "qty": qty, "unit": unit,
+                      "location": location, "expiry_days": expiry_days,
+                      "price": price})
+        i += 1
+    return items[:100]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -670,12 +1143,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/manifest.webmanifest":
+            return self._send(200, "application/manifest+json", MANIFEST)
+        if path == "/sw.js":
+            return self._send(200, "text/javascript", SERVICE_WORKER,
+                              {"Service-Worker-Allowed": "/"})
+        if path in ("/icon-192.png", "/icon-512.png"):
+            size = 192 if "192" in path else 512
+            return self._send(200, "image/png", _icon_png(size),
+                              {"Cache-Control": "public, max-age=604800"})
         if not self._authed():
             if path.startswith("/api/"):
                 return self._json({"error": "login required"}, 401)
             return self._login()
         if path == "/":
             self._send(200, "text/html; charset=utf-8", PAGE.encode())
+        elif path == "/api/push/key":
+            try:
+                _, pub = _vapid_keys()
+                self._json({"key": pub})
+            except ImportError:
+                self._json({"error": "Install python3-cryptography on the Pi first."}, 501)
         elif path == "/api/bootstrap":
             with db() as conn:
                 items = [dict(r) for r in conn.execute(
@@ -760,6 +1248,71 @@ class Handler(BaseHTTPRequestHandler):
             return self._do_login()
         if not self._authed():
             return self._json({"error": "login required"}, 401)
+        if path == "/api/receipt/parse":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            found = parse_receipt(str(d.get("text") or "")[:20000])
+            with db() as conn:
+                learned = {r["original"].lower(): r["display"] for r in
+                           conn.execute("SELECT * FROM learned_names")}
+            for it in found:
+                it["original"] = it["name"]
+                if it["name"].lower() in learned:
+                    it["name"] = learned[it["name"].lower()]
+            return self._json({"items": found})
+        if path == "/api/receipt/confirm":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            raw = d.get("items") if isinstance(d, dict) else None
+            if not isinstance(raw, list) or len(raw) > MAX_BATCH:
+                return self._json({"error": "items list required"}, 400)
+            rows, skipped = [], 0
+            for entry in raw:
+                row = _parse_item(entry)
+                if row is None:
+                    skipped += 1
+                else:
+                    rows.append((row, entry))
+            ids = []
+            with db() as conn:
+                for row, entry in rows:
+                    cur = conn.execute(
+                        "INSERT INTO items (name, qty, unit, location, expiry, added) VALUES (?,?,?,?,?,?)",
+                        row)
+                    ids.append(cur.lastrowid)
+                    original = str(entry.get("original") or "").strip()
+                    if original and original.lower() != row[0].lower():
+                        conn.execute(
+                            "INSERT INTO learned_names (original, display) VALUES (?,?) "
+                            "ON CONFLICT(original) DO UPDATE SET display=excluded.display",
+                            (original[:100], row[0]))
+                conn.commit()
+            return self._json({"ids": ids, "count": len(ids), "skipped": skipped}, 201)
+        if path == "/api/push/subscribe":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            keys = d.get("keys") or {}
+            endpoint = str(d.get("endpoint") or "")
+            p256dh = str(keys.get("p256dh") or "")
+            auth = str(keys.get("auth") or "")
+            if not endpoint.startswith("https://") or not p256dh or not auth:
+                return self._json({"error": "invalid subscription"}, 400)
+            with db() as conn:
+                conn.execute(
+                    "INSERT INTO push_subs (endpoint, p256dh, auth, created) VALUES (?,?,?,?) "
+                    "ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth",
+                    (endpoint[:1000], p256dh[:200], auth[:100], date.today().isoformat()))
+                conn.commit()
+            return self._json({"ok": True}, 201)
+        if path == "/api/notify/test":
+            try:
+                sent = _notify_expiring(force=True)
+            except ImportError:
+                return self._json({"error": "Install python3-cryptography on the Pi first."}, 501)
+            return self._json({"ok": True, "sent": sent})
         if path == "/api/settings":
             d = self._body()
             if d is None:
@@ -1002,6 +1555,7 @@ if __name__ == "__main__":
         print("WARNING: no password set (FRIDGE_PASSWORD or password.txt) -- "
               "anyone on your LAN can use this app.")
     print(f"Fridge Tracker on http://{BIND}:{PORT}")
+    threading.Thread(target=_notify_loop, daemon=True).start()
     # If BIND is the Tailscale 100.x address, tailscaled may not have
     # created it yet at boot -- retry for up to a minute instead of dying.
     for attempt in range(30):
