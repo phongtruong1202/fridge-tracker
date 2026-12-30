@@ -16,3 +16,4 @@ fridge.db-shm
 *.db-shm
 *.tmp
 .*.tmp
+icons/

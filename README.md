@@ -17,7 +17,8 @@ avoid waste with expiry tracking, and know what to cook with.
 - Expiry pills (📅 normal, ⏰ ≤3 days, ☠️ expired with pulsing red alert),
   an urgent strip (☠️ expired / ⏰ expiring soon, tap to filter),
   search, location/kind filters, sort by expiry/name/recent
-- Auto emoji icons, optional per-item photo, +/− quantity, edit, undo,
+- AI-generated icons (generated once per canonical item, cached and
+  reused across brands/languages), emoji fallback, optional per-item photo, +/− quantity, edit, undo,
   duplicate-merge with confirmation, quantity-to-zero delete prompt
 
 **Adding items**
@@ -50,7 +51,8 @@ avoid waste with expiry tracking, and know what to cook with.
 - Settings: appearance, background photo + dim, accent color, time zone,
   CSV export, database backup, change password
 - 📊 Consumption history: every removed item is logged
-  (used up / zero / ☠️ expired-wasted) for later analysis
+  (used up / zero / ☠️ expired-wasted); filter by date range, reason,
+  and wasted status, sort, preview, then export a real Excel (.xlsx)
 - **Daily auto-backup** to `backups/fridge-YYYY-MM-DD.db`, last 14 kept
 
 ## How it works
@@ -61,8 +63,10 @@ avoid waste with expiry tracking, and know what to cook with.
   CSRF origin checks, request-size caps, input validation throughout;
   the API token is scoped away from admin routes (password, backup,
   settings, push)
-- AI scanning uses the Gemini free tier with on-Pi Tesseract OCR as
-  fallback; without an API key everything still works via OCR/manual
+- AI scanning uses Gemini with on-Pi Tesseract OCR as fallback;
+  without an API key everything still works via OCR/manual.
+  Item names are canonicalized by AI (cached) so 'Thit bo xay' and
+  'Ground Beef 80/20' are the same item for icons, staples, and stats
 
 ## Setup
 

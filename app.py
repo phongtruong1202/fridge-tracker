@@ -22,6 +22,7 @@ import threading
 import urllib.request
 import zlib
 import hashlib
+import io
 import hmac
 import json
 import math
@@ -174,6 +175,13 @@ def _init_db():
         conn.execute("ALTER TABLE items ADD COLUMN photo INTEGER NOT NULL DEFAULT 0")
     if "kind" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN kind TEXT NOT NULL DEFAULT 'raw'")
+    if "canonical" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN canonical TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS canonical_map (
+            name_norm TEXT PRIMARY KEY,
+            canonical TEXT NOT NULL
+        )""")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS staples (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -228,6 +236,9 @@ def _init_db():
             wasted INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    hcols = [r[1] for r in conn.execute("PRAGMA table_info(history)")]
+    if "canonical" not in hcols:
+        conn.execute("ALTER TABLE history ADD COLUMN canonical TEXT NOT NULL DEFAULT ''")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -680,6 +691,36 @@ PAGE = """<!doctype html>
         </button>
         <div id="hist-box" style="display:none;margin-top:8px">
           <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
+          <div class="row">
+            <input type="date" id="hist-from" aria-label="From date">
+            <input type="date" id="hist-to" aria-label="To date">
+          </div>
+          <div class="row" style="margin-top:8px">
+            <select id="hist-reason" aria-label="Reason filter">
+              <option value="">All reasons</option>
+              <option value="used_up">Used up</option>
+              <option value="zero">Qty to zero</option>
+              <option value="manual">Removed manually</option>
+              <option value="expired">☠️ Expired / tossed</option>
+            </select>
+            <select id="hist-wasted" aria-label="Wasted filter">
+              <option value="">Wasted: all</option>
+              <option value="1">Wasted only</option>
+              <option value="0">Not wasted</option>
+            </select>
+            <select id="hist-sort" aria-label="Sort">
+              <option value="removed_desc">Newest first</option>
+              <option value="removed_asc">Oldest first</option>
+              <option value="name">Name A–Z</option>
+              <option value="canonical">Item group</option>
+              <option value="qty_desc">Quantity high–low</option>
+            </select>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button class="ghost" onclick="previewHist()">👁 Preview</button>
+            <button onclick="exportHist()">⬇ Export Excel (.xlsx)</button>
+          </div>
+          <p id="hist-preview-note" style="color:var(--muted);font-size:13px;margin:8px 0 0"></p>
           <div id="hist-list" style="font-size:14px"></div>
         </div>
       </div>
@@ -942,7 +983,11 @@ const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗']
 [/coconut/,'🥥'],[/avocado/,'🥑'],[/tomato/,'🍅'],[/carrot/,'🥕'],[/potato/,'🥔'],
 [/onion|garlic/,'🧅'],[/spinach|lettuce|kale|greens/,'🥬'],[/mushroom/,'🍄'],
 [/butter/,'🧈'],[/juice/,'🧃'],[/coffee/,'☕'],[/tea/,'🍵'],[/beer/,'🍺'],[/wine/,'🍷'],
-[/cake|cookie|chocolate/,'🍰'],[/ice cream/,'🍨'],[/soup/,'🍲'],[/sauce|ketchup/,'🥫']];
+[/cake|cookie|chocolate/,'🍰'],[/ice cream/,'🍨'],[/soup/,'🍲'],[/sauce|ketchup/,'🥫'],[/gà|vit|duck/,'🍗'],[/thịt|heo|bò/,'🥩'],
+[/cá|mực/,'🐟'],[/tôm|cua/,'🦐'],[/trứng/,'🥚'],[/sữa/,'🥛'],[/gạo|cơm/,'🍚'],
+[/phở|bún|mì/,'🍜'],[/rau|cải/,'🥬'],[/cà phê/,'☕'],[/trà/,'🍵'],
+[/bánh/,'🍰'],[/chuối/,'🍌'],[/cam|chanh/,'🍊'],[/táo/,'🍎'],[/dừa/,'🥥'],
+[/đậu|tofu/,'⬜'],[/nước mắm|tương/,'🥫'],[/ớt/,'🌶️'],[/tỏi|hành/,'🧅']];
 function itemIcon(i){
   if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
   const n=i.name.toLowerCase();
@@ -970,7 +1015,14 @@ async function scanItem(input){
     if(d.qty) document.getElementById('qty').value=d.qty;
     if(d.unit) setUnit(d.unit);
     if(d.expiry) document.getElementById('expiry').value=d.expiry;
-    st.textContent='check the fields, then tap Add ✓';
+    if(!pendingPhoto){
+      const s2=Math.min(1,256/Math.max(img.width,img.height));
+      const c2=document.createElement('canvas');
+      c2.width=Math.round(img.width*s2); c2.height=Math.round(img.height*s2);
+      c2.getContext('2d').drawImage(img,0,0,c2.width,c2.height);
+      pendingPhoto=c2.toDataURL('image/jpeg',0.85).split(',')[1];
+    }
+    st.textContent='check the fields, then tap Add ✓ (photo will be the icon)';
   }catch(e){st.textContent='scan failed: '+e.message;}
   input.value='';
 }
@@ -1348,6 +1400,31 @@ async function toggleHist(){
     `<div class="item"><div class="grow"><div class="name" style="font-size:15px">${esc(h.name)}</div>
      <div class="meta">${h.qty} ${esc(h.unit)} · ${esc(h.added)} → ${esc(h.removed)}${h.wasted?' · <span class="expired">wasted</span>':''}</div></div></div>`
   ).join('')||'<div class="empty">Nothing finished yet.</div>';
+}
+function histParams(){
+  const q=new URLSearchParams();
+  const f=document.getElementById('hist-from').value;
+  const t=document.getElementById('hist-to').value;
+  const r=document.getElementById('hist-reason').value;
+  const w=document.getElementById('hist-wasted').value;
+  const so=document.getElementById('hist-sort').value;
+  if(f)q.set('from',f); if(t)q.set('to',t);
+  if(r)q.set('reason',r); if(w)q.set('wasted',w);
+  if(so)q.set('sort',so);
+  return q.toString();
+}
+async function previewHist(){
+  const r=await fetch('/api/history?'+histParams());
+  const d=await r.json();
+  document.getElementById('hist-preview-note').textContent=
+    'Preview: '+d.history.length+' row(s) match — export uses exactly these filters.';
+  document.getElementById('hist-list').innerHTML=d.history.slice(0,50).map(h=>
+    `<div class="item"><div class="grow"><div class="name" style="font-size:15px">${esc(h.name)}</div>
+     <div class="meta">${h.qty} ${esc(h.unit)} · ${esc(h.location)} · ${esc(h.added)} → ${esc(h.removed)} · ${esc(h.reason)}${h.wasted?' · <span class="expired">wasted</span>':''}</div></div></div>`
+  ).join('')||'<div class="empty">No rows match these filters.</div>';
+}
+function exportHist(){
+  window.location.href='/api/history.xlsx?'+histParams();
 }
 function toggleQuick(){
   const b=document.getElementById('quick-box');
@@ -1987,6 +2064,151 @@ def _gemini_json(img, prompt):
         return None
 
 
+GEMINI_IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
+ICON_DIR = os.path.join(HERE, "icons")
+_icon_lock = threading.Lock()
+_icon_generating = set()
+
+
+def _icon_cache_path(name):
+    key = hashlib.sha1(" ".join(str(name).lower().split()).encode()).hexdigest()
+    return os.path.join(ICON_DIR, key + ".jpg")
+
+
+def _norm_name(name):
+    return " ".join(str(name).lower().split())
+
+
+def _canonical_for(name):
+    """Canonical item identity: cached map first, then one AI call per
+    unique name, normalized name as fallback. Never raises."""
+    norm = _norm_name(name)
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT canonical FROM canonical_map WHERE name_norm=?",
+                (norm,)).fetchone()
+        if row:
+            return row[0]
+    except Exception:
+        return norm
+    canonical = norm
+    key = _gemini_key()
+    if key:
+        prompt = (
+            "Map this grocery/household item name to a short canonical "
+            "identity: lowercase English, singular, no brand, no size, "
+            "no packaging, no percentages. Examples: 'Thit bo xay 80/20' "
+            "-> 'ground beef'; 'Kirkland Egg Whites 16oz' -> 'egg whites'; "
+            "'Fresh Coconut w/o Skin' -> 'coconut'; 'Sua tuoi TH true milk' "
+            "-> 'milk'. Reply JSON {\"canonical\": \"...\"} only. Name: "
+            + str(name)[:100])
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json",
+                                 "temperature": 0},
+        }).encode()
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent",
+            data=payload,
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": key})
+        try:
+            with _ai_sem, urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read(200_000))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            got = str(json.loads(text).get("canonical", "")).strip().lower()
+            got = " ".join(got.split())[:60]
+            if got and all(c.isalnum() or c in " -&" for c in got):
+                canonical = got
+        except Exception:
+            pass
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO canonical_map (name_norm, canonical) "
+                "VALUES (?,?)", (norm, canonical))
+            conn.commit()
+    except Exception:
+        pass
+    return canonical
+
+
+def _generate_icon(name):
+    """Generate one icon image for a name via Gemini; cache forever.
+    Returns cache path or None. Called at most once per unique name."""
+    path = _icon_cache_path(name)
+    if os.path.exists(path):
+        return path
+    key = _gemini_key()
+    if not key:
+        return None
+    prompt = ("A single flat emoji-style icon of " + str(name)[:80] +
+              ", centered, plain white background, no text, no words, "
+              "simple bold shapes, grocery item illustration")
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseModalities": ["IMAGE"]},
+    }).encode()
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_IMAGE_MODEL}:generateContent",
+        data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with _ai_sem, urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read(4_000_000))
+        for part in data["candidates"][0]["content"]["parts"]:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                img = base64.b64decode(inline["data"])
+                if len(img) > 2_000_000 or not _image_ok(img):
+                    return None
+                os.makedirs(ICON_DIR, exist_ok=True)
+                tmp = path + f".tmp{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(img)
+                os.replace(tmp, path)
+                return path
+    except Exception:
+        return None
+    return None
+
+
+def _maybe_ai_icon(item_id, name):
+    """Background: give a photo-less item a generated icon (cached by name)."""
+    def work():
+        with _icon_lock:
+            if name.lower() in _icon_generating:
+                return
+            _icon_generating.add(name.lower())
+        try:
+            canonical = _canonical_for(name)
+            with db() as conn:
+                conn.execute("UPDATE items SET canonical=? WHERE id=?",
+                             (canonical, item_id))
+                conn.commit()
+            cached = _generate_icon(canonical)
+            if not cached:
+                return
+            dest = os.path.join(HERE, f"item-{item_id}.jpg")
+            if os.path.exists(dest):
+                return
+            with open(cached, "rb") as fsrc, open(dest, "wb") as fdst:
+                fdst.write(fsrc.read())
+            with db() as conn:
+                conn.execute("UPDATE items SET photo=? WHERE id=? AND photo=0",
+                             (int(time.time()), item_id))
+                conn.commit()
+        except Exception:
+            pass
+        finally:
+            with _icon_lock:
+                _icon_generating.discard(name.lower())
+    threading.Thread(target=work, daemon=True).start()
+
+
 RECEIPT_AI_PROMPT = (
     "This is a grocery receipt photo. Extract only food/grocery items "
     "(skip bags, coupons, subtotal, tax, total, payment lines). Reply with "
@@ -2062,11 +2284,20 @@ def _check_staples():
     """Auto-add staples at/below minimum to shopping list."""
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        totals = {r[0].lower(): r[1] for r in conn.execute(
-            "SELECT name, COALESCE(SUM(qty),0) FROM items GROUP BY name COLLATE NOCASE")}
+        totals = {}
+        for r in conn.execute(
+                "SELECT name, canonical, COALESCE(SUM(qty),0) FROM items "
+                "GROUP BY name COLLATE NOCASE, canonical"):
+            totals[r[0].lower()] = totals.get(r[0].lower(), 0) + r[2]
+            if r[1]:
+                totals[r[1]] = totals.get(r[1], 0) + r[2]
         in_list = {r[0].lower() for r in conn.execute("SELECT name FROM shopping")}
         for st in conn.execute("SELECT * FROM staples").fetchall():
-            if totals.get(st["name"].lower(), 0) <= st["min_qty"]:
+            _canon = conn.execute(
+                "SELECT canonical FROM canonical_map WHERE name_norm=?",
+                (_norm_name(st["name"]),)).fetchone()
+            _total = totals.get(_canon[0], 0) if _canon else totals.get(st["name"].lower(), 0)
+            if _total <= st["min_qty"]:
                 if st["name"].lower() not in in_list:
                     conn.execute(
                         "INSERT INTO shopping (name, qty, unit, added) VALUES (?,?,?,?)",
@@ -2165,6 +2396,102 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._sem.release()
+
+
+def _history_rows(qs):
+    """Filtered/sorted history rows from query params (validated)."""
+    def one(k):
+        v = qs.get(k, [""])[0]
+        return v if isinstance(v, str) else ""
+    frm, to = one("from"), one("to")
+    reason, wasted = one("reason"), one("wasted")
+    sort = one("sort")
+    where, args = [], []
+    if _valid_date(frm):
+        where.append("removed>=?"); args.append(frm)
+    if _valid_date(to):
+        where.append("removed<=?"); args.append(to)
+    if reason in ("used_up", "zero", "manual", "expired"):
+        where.append("reason=?"); args.append(reason)
+    if wasted in ("0", "1"):
+        where.append("wasted=?"); args.append(int(wasted))
+    order = {"removed_desc": "removed DESC, id DESC",
+             "removed_asc": "removed ASC, id ASC",
+             "name": "name COLLATE NOCASE ASC, removed DESC",
+             "canonical": "canonical ASC, removed DESC",
+             "qty_desc": "qty DESC, removed DESC"}.get(sort, "removed DESC, id DESC")
+    sql = "SELECT * FROM history"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY " + order + " LIMIT 5000"
+    with db() as conn:
+        return [dict(r) for r in conn.execute(sql, args)]
+
+
+def _xlsx_bytes(rows):
+    """Minimal real .xlsx (zip of XML), stdlib only."""
+    import zipfile
+    from xml.sax.saxutils import escape as xesc
+    cols = ["name", "canonical", "qty", "unit", "location", "expiry",
+            "added", "removed", "reason", "wasted"]
+    def cell(ref, val):
+        if isinstance(val, (int, float)):
+            return f'<c r="{ref}"><v>{val}</v></c>'
+        return f'<c r="{ref}" t="inlineStr"><is><t>{xesc(str(val))}</t></is></c>'
+    def colname(i):
+        n = ""
+        i += 1
+        while i:
+            i, r = divmod(i - 1, 26)
+            n = chr(65 + r) + n
+        return n
+    sheet_rows = []
+    sheet_rows.append("<row r=\"1\">" + "".join(
+        cell(colname(i) + "1", c) for i, c in enumerate(cols)) + "</row>")
+    for ri, row in enumerate(rows, start=2):
+        sheet_rows.append(f'<row r="{ri}">' + "".join(
+            cell(colname(i) + str(ri), row.get(c, ""))
+            for i, c in enumerate(cols)) + "</row>")
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/'
+             'spreadsheetml/2006/main"><sheetData>' +
+             "".join(sheet_rows) + "</sheetData></worksheet>")
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/'
+                'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+                'openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="History" sheetId="1" r:id="rId1"/>'
+                '</sheets></workbook>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/'
+            'package/2006/relationships"><Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+    wb_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<Relationships xmlns="http://schemas.openxmlformats.org/'
+               'package/2006/relationships"><Relationship Id="rId1" '
+               'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+               'relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+               '</Relationships>')
+    types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+             'content-types"><Default Extension="rels" ContentType='
+             '"application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             '<Override PartName="/xl/workbook.xml" ContentType="application/'
+             'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+             '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+             '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+             'worksheet+xml"/></Types>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2365,6 +2692,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"ok": False, "error": type(e).__name__}, 500)
         path = urlparse(self.path).path
+        qs = parse_qs(urlparse(self.path).query)
         if path == "/manifest.webmanifest":
             return self._send(200, "application/manifest+json", MANIFEST)
         if path == "/sw.js":
@@ -2455,10 +2783,18 @@ class Handler(BaseHTTPRequestHandler):
                           {"ETag": etag,
                            "Cache-Control": "private, max-age=86400"})
             self.wfile.write(body)
+        elif path == "/api/history.xlsx":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            body = _xlsx_bytes(_history_rows(qs))
+            self._send(200, body,
+                       "application/vnd.openxmlformats-officedocument."
+                       "spreadsheetml.sheet",
+                       {"Content-Disposition":
+                        'attachment; filename="consumption-history.xlsx"'})
         elif path == "/api/history":
             with db() as conn:
-                rows = [dict(r) for r in conn.execute(
-                    "SELECT * FROM history ORDER BY id DESC LIMIT 200")]
+                rows = _history_rows(qs)[:500]
                 total = conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
                 wasted = conn.execute(
                     "SELECT COUNT(*) FROM history WHERE wasted=1").fetchone()[0]
@@ -2996,6 +3332,7 @@ class Handler(BaseHTTPRequestHandler):
                      _today().isoformat(), kind))
                 conn.execute("DELETE FROM shopping WHERE id=?", (int(parts[2]),))
                 conn.commit()
+            _maybe_ai_icon(cur.lastrowid, row["name"])
             return self._json({"id": cur.lastrowid, "name": row["name"],
                                "qty": row["qty"], "unit": unit,
                                "location": location, "expiry": expiry,
@@ -3019,8 +3356,11 @@ class Handler(BaseHTTPRequestHandler):
                     cur = conn.execute(
                         "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                         row)
-                    ids.append(cur.lastrowid)
+                    ids.append((cur.lastrowid, row[0]))
                 conn.commit()
+            for _iid, _nm in ids:
+                _maybe_ai_icon(_iid, _nm)
+            ids = [i for i, _ in ids]
             return self._json({"ids": ids, "count": len(ids),
                                "skipped": skipped}, 201)
         row = _parse_item(d)
@@ -3031,6 +3371,7 @@ class Handler(BaseHTTPRequestHandler):
                 "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                 row)
             conn.commit()
+        _maybe_ai_icon(cur.lastrowid, row[0])
         self._json({"id": cur.lastrowid}, 201)
 
     def _do_login(self):
@@ -3120,9 +3461,10 @@ class Handler(BaseHTTPRequestHandler):
                 wasted = 1 if reason == "expired" or (row["expiry"] and row["expiry"] < today) else 0
                 conn.execute(
                     "INSERT INTO history (name, qty, unit, location, expiry, added,"
-                    " removed, reason, wasted) VALUES (?,?,?,?,?,?,?,?,?)",
+                    " removed, reason, wasted, canonical) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], row["unit"], row["location"],
-                     row["expiry"], row["added"], today, reason, wasted))
+                     row["expiry"], row["added"], today, reason, wasted,
+                     row["canonical"] if "canonical" in row.keys() else ""))
                 conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
                 conn.commit()
             try:
@@ -3159,6 +3501,16 @@ if __name__ == "__main__":
               "anyone on your LAN can use this app.")
     print(f"Fridge Tracker on http://{BIND}:{PORT}")
     threading.Thread(target=_notify_loop, daemon=True).start()
+    def _backfill_canonical():
+        try:
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT id, name FROM items WHERE canonical=''").fetchall()
+            for r in rows:
+                _maybe_ai_icon(r[0], r[1])
+        except Exception:
+            pass
+    threading.Thread(target=_backfill_canonical, daemon=True).start()
     # If BIND is the Tailscale 100.x address, tailscaled may not have
     # created it yet at boot -- retry for up to a minute instead of dying.
     for attempt in range(30):
