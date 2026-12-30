@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.29"
-APP_UPDATED = "2026-12-30 13:00 PST"
+APP_VERSION = "5.30"
+APP_UPDATED = "2026-12-30 13:45 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -49,6 +49,7 @@ _login_attempts = {}  # ip -> [timestamps of failed logins]
 _login_lock = threading.Lock()
 _ocr_sem = threading.Semaphore(1)  # one tesseract/zbar at a time (Pi RAM)
 _ai_sem = threading.Semaphore(2)  # bound concurrent Gemini calls
+_thumb_sem = threading.Semaphore(1)  # one Pillow thumbnail decode at a time (Pi RAM)
 _scan_attempts = {}
 _scan_lock = threading.Lock()
 _db_ready = False
@@ -293,23 +294,27 @@ def _parse_preset(d):
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b7285">
+<meta name="theme-color" content="#1e293b">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Fridge Tracker</title>
+<script>(function(){try{var d=document.documentElement;var t=localStorage.getItem('fridge-theme');if(t==='light'||t==='dark')d.setAttribute('data-theme',t);var a=localStorage.getItem('fridge-accent');if(a&&/^#[0-9a-fA-F]{6}$/.test(a))d.style.setProperty('--accent',a);if(localStorage.getItem('fridge-doors')==='0'||sessionStorage.getItem('fridge-doors-played')||matchMedia('(prefers-reduced-motion:reduce)').matches)d.classList.add('no-doors');else d.classList.add('doors-wait');}catch(e){}})();</script>
 <style>
-  :root{--accent:#0b7285;--dim:0.55;--card:rgba(255,255,255,.88);--text:#17212b;
+  :root{--accent:#0b7285;--dim:0.55;--bg:#f4f6f8;--card:rgba(255,255,255,.88);--text:#17212b;
     --muted:#64748b;--border:#edf1f4;--input:#fff;--dim-rgb:244,246,248;--soft:#e7f5f7}
   @media (prefers-color-scheme:dark){
-    :root:not([data-theme="light"]){--card:rgba(30,41,59,.86);--text:#f1f5f9;
+    :root:not([data-theme="light"]){--bg:#0b1120;--card:rgba(30,41,59,.86);--text:#f1f5f9;
       --muted:#94a3b8;--border:rgba(255,255,255,.1);--input:rgba(15,23,42,.85);
       --dim-rgb:11,17,32;--soft:rgba(56,189,248,.16)}}
-  :root[data-theme="dark"]{--card:rgba(30,41,59,.86);--text:#f1f5f9;
+  :root[data-theme="dark"]{--bg:#0b1120;--card:rgba(30,41,59,.86);--text:#f1f5f9;
     --muted:#94a3b8;--border:rgba(255,255,255,.1);--input:rgba(15,23,42,.85);
     --dim-rgb:11,17,32;--soft:rgba(56,189,248,.16)}
-  body{font-family:-apple-system,system-ui,sans-serif;margin:0;overscroll-behavior-y:contain;background:#f4f6f8;color:var(--text);
+  html{background:var(--bg)}
+  html.doors-wait{background:#1e293b}
+  html.no-doors #doors{display:none}
+  body{font-family:-apple-system,system-ui,sans-serif;margin:0;overscroll-behavior-y:contain;background:transparent;color:var(--text);
     min-height:100vh}
   #bg{position:fixed;inset:0;z-index:-2;background-size:cover;background-position:center;
     background-repeat:no-repeat}
@@ -334,7 +339,7 @@ PAGE = """<!doctype html>
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) button.ghost{color:#7dd3fc;border-color:#7dd3fc}}
   :root[data-theme="dark"] button.ghost{color:#7dd3fc;border-color:#7dd3fc}
   button.danger{background:#e03131}
-  .item{display:flex;align-items:center;gap:8px;padding:12px 0;content-visibility:auto;contain-intrinsic-size:0 76px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
   .actions{display:none;gap:8px;width:100%;justify-content:flex-end}
   .item.open .actions{display:flex}
   .item{cursor:pointer}
@@ -402,8 +407,7 @@ PAGE = """<!doctype html>
   .chip:active,.qtybtn:active{transform:scale(.92)}
   .tabs button:active{transform:scale(.98)}
   @keyframes fadeSlide{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-  .item{animation:fadeSlide .25s ease both}
-  .card{animation:fadeSlide .3s ease both}
+  .card{animation:fadeSlide .25s ease both}
   #toast{transition:opacity .2s ease,transform .2s ease}
   @media (prefers-reduced-motion:reduce){
     button,.item,.card,#toast{transition:none;animation:none}
@@ -419,13 +423,21 @@ PAGE = """<!doctype html>
   #splash .sub{font-size:14px;opacity:.9;animation:fadeSlide .7s .3s ease both}
   body:not(.splash) #splash{opacity:0;pointer-events:none}
   @media (prefers-reduced-motion:reduce){header,main,#splash{transition:none}}
-  .photo-btn{background:var(--accent);color:#fff;border:none;border-radius:14px;
-    padding:14px 10px;font-size:16px;font-weight:700;cursor:pointer;flex:1}
+  .photo-btn{background:var(--soft);color:var(--accent-hi);
+    border:1px solid color-mix(in srgb,var(--accent-hi) 32%,transparent);
+    border-radius:12px;padding:10px 6px;font-size:13px;font-weight:600;
+    cursor:pointer;flex:1;white-space:nowrap;display:inline-flex;
+    align-items:center;justify-content:center;gap:4px}
   .exp-pill{display:inline-block;border-radius:999px;padding:2px 10px;font-weight:700;
     font-size:13px;background:#e0f2fe;color:#075985}
   .exp-pill.soon{background:#ffedd5;color:#c2410c}
   .exp-pill.expired{background:#fee2e2;color:#b91c1c}
-  #expiry{border:2px solid #f59e0b;background:#fffbeb;color:#17212b;font-weight:700}
+  .date-wrap{position:relative;width:100%}
+  .date-wrap input[type="date"]{width:100%;height:46px;font-weight:500}
+  .date-wrap .date-ph{position:absolute;left:12px;top:50%;transform:translateY(-50%);
+    color:var(--muted);font-size:15px;pointer-events:none;transition:opacity .12s}
+  .date-wrap.has-val .date-ph,.date-wrap:focus-within .date-ph{opacity:0}
+  .date-wrap:not(.has-val):not(:focus-within) input[type="date"]{color:transparent}
   .item.expired-item{background:rgba(220,38,38,.12);border:2px solid #dc2626;
     border-radius:12px;padding:6px;}
   @keyframes deadPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.0)}
@@ -433,14 +445,14 @@ PAGE = """<!doctype html>
   .dead-badge{background:#7f1d1d;color:#fff;font-size:12px;font-weight:800;
     border-radius:8px;padding:2px 9px;margin-left:6px;vertical-align:2px}
   @media (prefers-reduced-motion:reduce){.item.expired-item{animation:none}}
-  .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
+  .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px;background:var(--soft);display:block}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:var(--soft)}
 
   :root[data-theme="dark"]{color-scheme:dark;--accent-hi:color-mix(in srgb,var(--accent) 55%,#ffffff)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--accent-hi:color-mix(in srgb,var(--accent) 55%,#ffffff)}}
-  :root[data-theme="dark"] #expiry,:root[data-theme="dark"] input[type="date"]{background:rgba(245,158,11,.16);color:#fef3c7;border-color:#f59e0b}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) #expiry,:root:not([data-theme="light"]) input[type="date"]{background:rgba(245,158,11,.16);color:#fef3c7;border-color:#f59e0b}}
+  :root[data-theme="dark"] input,:root[data-theme="dark"] select{border-color:var(--border)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) input,:root:not([data-theme="light"]) select{border-color:var(--border)}}
   #hist-from,#hist-to{background:var(--input)!important;color:var(--text)!important;border-color:var(--border)!important}
   :root[data-theme="dark"] .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}}
@@ -478,7 +490,7 @@ PAGE = """<!doctype html>
   .t-label{white-space:nowrap}
 
   #doors{position:fixed;inset:0;z-index:70;perspective:1200px;pointer-events:none}
-  #doors .door{position:absolute;top:0;bottom:0;width:50.5%;
+  #doors .door{position:absolute;top:0;bottom:0;width:50.5%;overflow:hidden;
     background:linear-gradient(180deg,#334155,#1e293b);
     transition:transform .55s cubic-bezier(.3,.7,.3,1);will-change:transform}
   #doors .door.left{left:0;transform-origin:left center;border-right:1px solid rgba(255,255,255,.15)}
@@ -491,29 +503,40 @@ PAGE = """<!doctype html>
     opacity:0;transition:opacity .4s}
   #doors.open .glow{opacity:1}
   @media (prefers-reduced-motion:reduce){#doors{display:none}}
-  :root{--bg:#f4f6f8} :root[data-theme="dark"]{--bg:#0b1120}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0b1120}}
-  html{background:var(--bg)} body{background:transparent}
   *{box-sizing:border-box}
   input,select,textarea{max-width:100%;min-width:0}
   .row>*{min-width:0}
+  #refresh-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
+    width:44px;height:44px;border-radius:14px;cursor:pointer;display:flex;
+    align-items:center;justify-content:center;padding:0}
   #doors-open{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);z-index:2;
     background:rgba(15,23,42,.85);border:2px solid rgba(255,255,255,.85);color:#fff;
     border-radius:999px;padding:14px 34px;font-size:18px;font-weight:700;cursor:pointer;
     box-shadow:0 4px 18px rgba(0,0,0,.45)}
   #doors.open #doors-open{opacity:0;pointer-events:none;transition:opacity .2s}
-  .magnet{position:absolute;width:26%;aspect-ratio:1;object-fit:cover;background:#fff;
-    padding:4px 4px 14px;border-radius:3px;box-shadow:0 3px 10px rgba(0,0,0,.45);z-index:1}
+  .magnet{position:absolute;width:54%;max-width:140px;aspect-ratio:1;object-fit:cover;background:#fff;
+    padding:4px 4px 14px;border-radius:3px;box-shadow:0 3px 10px rgba(0,0,0,.45);z-index:1;pointer-events:none}
+  .magnet-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:6px}
+  .magnet-slot{position:relative;border:1px dashed var(--ghost-border);border-radius:12px;
+    background:var(--ghost-bg);aspect-ratio:1;display:flex;align-items:center;
+    justify-content:center;overflow:hidden;color:var(--text)}
+  .magnet-slot.filled{border-style:solid}
+  .magnet-slot img{width:100%;height:100%;object-fit:cover;display:block;cursor:pointer}
+  .magnet-slot .ms-add{width:100%;height:100%;background:transparent;border:0;color:var(--muted);
+    font-size:13px;font-weight:600;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:2px;padding:6px;cursor:pointer}
+  .magnet-slot .ms-badge{position:absolute;left:5px;bottom:5px;background:rgba(15,23,42,.72);
+    color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px;pointer-events:none}
+  .magnet-slot .ms-del{position:absolute;top:4px;right:4px;width:24px;height:24px;padding:0;
+    border-radius:999px;background:rgba(15,23,42,.78);color:#fff;border:1px solid rgba(255,255,255,.35);
+    font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer}
 </style></head><body>
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
 <header style="display:flex;justify-content:space-between;align-items:center">
 <h1>🧊 Fridge Tracker</h1>
 <div style="display:flex;flex-direction:column;align-items:center;gap:2px">
-<button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh"
-  style="background:rgba(255,255,255,.22);border:none;color:#fff;
-  width:44px;height:44px;border-radius:14px;cursor:pointer;display:flex;
-  align-items:center;justify-content:center">
+<button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh">
 <svg id="refresh-icon" width="24" height="24" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
@@ -578,7 +601,7 @@ PAGE = """<!doctype html>
     </div>
     <div class="row" style="margin-top:8px;align-items:flex-end">
       <div class="field"><label for="expiry">Expiry date (optional)</label>
-      <input id="expiry" type="date" aria-label="Expiry date"></div>
+      <div class="date-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncExpiryState()" onchange="syncExpiryState()"><span class="date-ph">No expiry date</span></div></div>
       <button id="addbtn" onclick="add()" style="flex:0 0 auto;min-width:96px;height:46px">Add</button>
     </div>
     <div class="row" style="margin-top:8px">
@@ -703,13 +726,8 @@ PAGE = """<!doctype html>
           <button class="ghost" onclick="removeBg()">Remove</button>
         </div>
         <input id="bgfile" type="file" accept="image/*" style="display:none" onchange="uploadBg(this)">
-        <div class="row" style="margin-top:8px">
-          <button class="ghost" onclick="document.getElementById('doorfile').click()">🚪 Fridge door photo</button>
-          <button class="ghost" onclick="removeDoor()">Remove door photo</button>
-        </div>
-        <input id="doorfile" type="file" accept="image/*" style="display:none" onchange="uploadDoor(this)">
-        <p style="margin:10px 0 4px">🧲 Door magnet photos (small, fast-loading):</p>
-        <div class="row" id="magnet-slots"></div>
+        <p style="margin:10px 0 4px">🧲 Door magnet photos (tap to set or replace):</p>
+        <div class="magnet-grid" id="magnet-slots"></div>
       </div>
       <div class="setting">
         <h3>Background dim</h3>
@@ -809,7 +827,6 @@ PAGE = """<!doctype html>
         </div>
       </div>
       <div class="setting">
-        <p style="color:var(--muted);font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
         <h3>Change password</h3>
         <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
         <div class="row">
@@ -818,7 +835,8 @@ PAGE = """<!doctype html>
           <button onclick="changePw()" style="flex:1 0 100%">Change password</button>
         </div>
       </div>
-      <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
+      <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 4px">Barcode data: Open Food Facts (ODbL).</p>
+      <p style="color:var(--muted);font-size:12px;text-align:center;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
     </div>
   </div>
 </main>
@@ -837,6 +855,9 @@ function show(v){
   document.getElementById('sub-add').style.display=v==='add'?'':'none';
   document.getElementById('sub-items').style.display=v==='add'?'none':'';
   document.getElementById('urgent-strip').style.display=v==='add'?'none':'';
+  window.scrollTo(0, 0);
+  document.documentElement.scrollTop = 0;
+  document.body.scrollTop = 0;
 }
 const ACCENTS=['#0b7285','#1971c2','#2b8a3e','#e8590c','#c2255c','#6741d9','#343a40'];
 function renderSwatches(){
@@ -855,7 +876,7 @@ function syncThemeColor(){
   const m=document.querySelector('meta[name="theme-color"]');
   if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
 }
-function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();renderSwatches();}
+function setAccent(c){document.documentElement.style.setProperty('--accent',c);try{localStorage.setItem('fridge-accent',c);}catch(e){}saveSetting('accent',c);syncThemeColor();renderSwatches();}
 function initSettingsUI(){
 try{
   const sel=document.getElementById('theme-sel');
@@ -891,12 +912,26 @@ document.querySelectorAll('#view-set .setting').forEach(sec=>{
 });
 }
 initSettingsUI();
-try{
-  const ms=document.getElementById('magnet-slots');
-  if(ms) ms.innerHTML=[0,1,2,3,4,5].map(i=>
-    `<button class="ghost" onclick="document.getElementById('magnetfile${i}').click()">🧲 ${i+1}</button>`+
-    `<input id="magnetfile${i}" type="file" accept="image/*" style="display:none" onchange="uploadMagnet(this,${i})">`).join('');
-}catch(e){}
+function renderMagnetSlots(list){
+  const ms=document.getElementById('magnet-slots'); if(!ms) return;
+  const bySlot={};
+  (list||[]).forEach(m=>{bySlot[m.slot]=m;});
+  ms.innerHTML=[0,1,2,3,4,5].map(i=>{
+    const m=bySlot[i];
+    const inp=`<input id="magnetfile${i}" type="file" accept="image/*" style="display:none" onchange="uploadMagnet(this,${i})">`;
+    if(m){
+      return `<div class="magnet-slot filled">`+
+        `<img src="/magnet/${i}?v=${m.v}" alt="Magnet ${i+1}" onclick="document.getElementById('magnetfile${i}').click()">`+
+        `<span class="ms-badge">#${i+1}</span>`+
+        `<button type="button" class="ms-del" aria-label="Remove magnet ${i+1}" onclick="event.stopPropagation();deleteMagnet(${i})">✕</button>`+
+        `${inp}</div>`;
+    }
+    return `<div class="magnet-slot">`+
+      `<button type="button" class="ms-add" onclick="document.getElementById('magnetfile${i}').click()"><span>🧲</span><span>Slot ${i+1}</span></button>`+
+      `${inp}</div>`;
+  }).join('');
+}
+renderMagnetSlots([]);
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
@@ -905,20 +940,21 @@ function setDim(v,save){
 async function loadSettings(){
   const r=await fetch('/api/settings'); if(r.status===401){location.reload();return;}
   const st=await r.json();
-  if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
+  if(st.accent){document.documentElement.style.setProperty('--accent',st.accent);try{localStorage.setItem('fridge-accent',st.accent);}catch(e){}}
   renderSwatches();
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
-  if(st.has_door) applyDoorPhoto(st.door_version);
   renderMagnets(st.magnets);
 }
 async function uploadBg(input){
   const file=input.files[0]; if(!file) return;
   const img=new Image();
+  const objUrl=URL.createObjectURL(file);
   img.onload=async()=>{
+    URL.revokeObjectURL(objUrl);
     const max=1600, scale=Math.min(1,max/Math.max(img.width,img.height));
     const canvas=document.createElement('canvas');
     canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
@@ -930,13 +966,9 @@ async function uploadBg(input){
       else alert('Upload failed.');
     },'image/jpeg',0.82);
   };
-  img.src=URL.createObjectURL(file);
+  img.onerror=()=>URL.revokeObjectURL(objUrl);
+  img.src=objUrl;
   input.value='';
-}
-async function removeDoor(){
-  await fetch('/api/door-photo',{method:'DELETE'});
-  document.querySelectorAll('#doors .door').forEach(d=>d.style.backgroundImage='');
-  alert('Door photo removed. Magnets stay.');
 }
 async function removeBg(){
   await fetch('/api/background',{method:'DELETE'});
@@ -1023,7 +1055,7 @@ async function need(id){
   const i=items.find(x=>x.id===id); if(!i) return;
   await fetch('/api/shopping',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:i.name,qty:1,unit:i.unit})});
-  loadShop(); alert(i.name+' added to shopping list.');
+  loadShop(); showToast('🛒 Added '+i.name+' to shopping list');
 }
 async function bought(id){
   const i=shopping.find(x=>x.id===id);
@@ -1037,13 +1069,18 @@ async function bought(id){
 async function delShop(id){
   await fetch('/api/shopping/'+id,{method:'DELETE'}); loadShop();
 }
+function syncExpiryState(){
+  const el=document.getElementById('expiry'), w=document.getElementById('expiry-wrap');
+  if(el&&w) w.classList.toggle('has-val', Boolean(el.value));
+}
 function setExpiry(days){
   const el=document.getElementById('expiry');
-  if(!days){ el.value=''; return; }
+  if(!days){ el.value=''; syncExpiryState(); return; }
   const d=new Date();
   d.setDate(d.getDate()+days);
   const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'), day=String(d.getDate()).padStart(2,'0');
   el.value=`${y}-${m}-${day}`;
+  syncExpiryState();
 }
 async function refreshPage(btn){
   const icon=document.getElementById('refresh-icon');
@@ -1085,59 +1122,56 @@ function renderUrgent(){
     ((exp||soon)&&urgentFilter?`<button class="urgent-pill" onclick="setUrgent('')">✕ Clear filter</button>`:'');
 }
 
-const MAGNET_POS=[[8,12,-4],[58,10,3],[14,42,2],[62,40,-3],[10,68,3],[56,66,-2]];
+const MAGNET_POS=[
+  ['left',16,10,-4], ['right',16,10,3],
+  ['left',12,30,2],  ['right',12,30,-3],
+  ['left',18,64,3],  ['right',18,64,-2]
+];
 function renderMagnets(list){
   document.querySelectorAll('#doors .magnet').forEach(m=>m.remove());
-  const doors=document.getElementById('doors'); if(!doors) return;
-  (list||[]).forEach(m=>{
-    const pos=MAGNET_POS[m.slot%6];
-    const img=document.createElement('img');
-    img.className='magnet'; img.src=`/magnet/${m.slot}?v=${m.v}`;
-    img.style.left=pos[0]+'%'; img.style.top=pos[1]+'%';
-    img.style.transform=`rotate(${pos[2]}deg)`;
-    doors.appendChild(img);
-  });
+  const leftDoor=document.querySelector('#doors .door.left');
+  const rightDoor=document.querySelector('#doors .door.right');
+  if(leftDoor && rightDoor){
+    (list||[]).forEach(m=>{
+      const s=m.slot%6, pos=MAGNET_POS[s];
+      const door=s%2===0?leftDoor:rightDoor;
+      const img=document.createElement('img');
+      img.className='magnet'; img.src=`/magnet/${m.slot}?v=${m.v}`;
+      img.alt=''; img.decoding='async';
+      img.style[pos[0]]=pos[1]+'%'; img.style.top=pos[2]+'%';
+      img.style.transform=`rotate(${pos[3]}deg)`;
+      door.appendChild(img);
+    });
+  }
+  renderMagnetSlots(list);
 }
 async function uploadMagnet(input,slot){
   const file=input.files[0]; if(!file) return;
   const img=new Image();
+  const objUrl=URL.createObjectURL(file);
   img.onload=()=>{
+    URL.revokeObjectURL(objUrl);
     const max=480, scale=Math.min(1,max/Math.max(img.width,img.height));
     const canvas=document.createElement('canvas');
     canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
     canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
     canvas.toBlob(async blob=>{
       const r=await fetch('/api/magnet/'+slot,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
-      if(r.ok){alert('Magnet photo saved. Reopen the app to see it on the door.');}
-      else alert('Upload failed.');
+      if(r.ok){await loadSettings(); showToast('🧲 Magnet #'+(slot+1)+' saved');}
+      else showToast('⚠️ Magnet upload failed');
     },'image/jpeg',0.8);
   };
-  img.src=URL.createObjectURL(file);
+  img.onerror=()=>URL.revokeObjectURL(objUrl);
+  img.src=objUrl;
+  input.value='';
 }
-function applyDoorPhoto(v){
-  document.querySelectorAll('#doors .door').forEach((d,i)=>{
-    d.style.backgroundImage=`url(/door-photo?v=${v||0})`;
-    d.style.backgroundSize='200% 100%';
-    d.style.backgroundPosition=i===0?'left center':'right center';
-  });
-}
-async function uploadDoor(input){
-  const file=input.files[0]; if(!file) return;
-  const img=new Image();
-  img.onload=()=>{
-    const max=1600, scale=Math.min(1,max/Math.max(img.width,img.height));
-    const canvas=document.createElement('canvas');
-    canvas.width=Math.round(img.width*scale); canvas.height=Math.round(img.height*scale);
-    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-    canvas.toBlob(async blob=>{
-      const r=await fetch('/api/door-photo',{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
-      if(r.ok){applyDoorPhoto(Date.now());alert('Door photo updated. Reopen the app to see it.');}
-      else alert('Upload failed.');
-    },'image/jpeg',0.82);
-  };
-  img.src=URL.createObjectURL(file);
+async function deleteMagnet(slot){
+  const r=await fetch('/api/magnet/'+slot,{method:'DELETE'});
+  if(r.ok){await loadSettings(); showToast('Magnet #'+(slot+1)+' removed');}
+  else showToast('⚠️ Could not remove magnet');
 }
 function openDoors(){
+  document.documentElement.classList.remove('doors-wait');
   const d=document.getElementById('doors');
   if(!d){ endSplash(); return; }
   d.classList.add('open');
@@ -1145,14 +1179,17 @@ function openDoors(){
 }
 function maybeOpenDoors(){
   const d=document.getElementById('doors');
-  if(!d) return;
+  if(!d){ document.documentElement.classList.remove('doors-wait'); return; }
   let play=true;
   try{
     if(localStorage.getItem('fridge-doors')==='0') play=false;
     if(sessionStorage.getItem('fridge-doors-played')) play=false;
     sessionStorage.setItem('fridge-doors-played','1');
   }catch(e){}
-  if(!play || matchMedia('(prefers-reduced-motion: reduce)').matches){ d.remove(); endSplash(); return; }
+  if(!play || matchMedia('(prefers-reduced-motion: reduce)').matches){
+    document.documentElement.classList.remove('doors-wait');
+    d.remove(); endSplash(); return;
+  }
   d.style.pointerEvents='auto';
 }
 let splashDone=false;
@@ -1172,14 +1209,13 @@ async function loadAll(){
   render(); renderPresets(); renderShop(); applySettings(d.settings); maybeOpenDoors();
 }
 function applySettings(st){
-  if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
+  if(st.accent){document.documentElement.style.setProperty('--accent',st.accent);try{localStorage.setItem('fridge-accent',st.accent);}catch(e){}}
   renderSwatches(); syncThemeColor();
   if(st.last_backup) document.getElementById('last-backup').textContent=st.last_backup;
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
-  if(st.has_door) applyDoorPhoto(st.door_version);
   renderMagnets(st.magnets);
 }
 function daysLeft(d){ if(!d) return null;
@@ -1211,7 +1247,7 @@ const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗']
 [/đậu|tofu/,'⬜'],[/nước mắm|tương/,'🥫'],[/ớt/,'🌶️'],[/tỏi|hành/,'🧅']];
 const EMOJI_RE=EMOJI.map(([re,e])=>[new RegExp('(^|[^\\p{L}\\p{M}\\p{N}])(?:'+re.source+')s?(?![\\p{L}\\p{M}\\p{N}])','u'),e]);
 function itemIcon(i){
-  if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
+  if(i.photo) return `<img class="thumb" width="46" height="46" decoding="async" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
   const n=i.name.toLowerCase();
   const hit=EMOJI_RE.find(([re])=>re.test(n));
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
@@ -1236,7 +1272,7 @@ async function scanItem(input){
     if(d.name) document.getElementById('name').value=d.name;
     if(d.qty) document.getElementById('qty').value=d.qty;
     if(d.unit) setUnit(d.unit);
-    if(d.expiry) document.getElementById('expiry').value=d.expiry;
+    if(d.expiry){document.getElementById('expiry').value=d.expiry;syncExpiryState();}
     if(!pendingPhoto){
       const s2=Math.min(1,256/Math.max(img.width,img.height));
       const c2=document.createElement('canvas');
@@ -1351,6 +1387,7 @@ function edit(id){
   setUnit(i.unit);
   document.getElementById('location').value=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(i.location)?i.location:'Fridge';
   document.getElementById('expiry').value=i.expiry||'';
+  syncExpiryState();
   document.getElementById('kind').value=i.kind||'raw';
   document.getElementById('addbtn').textContent='Save changes';
   document.getElementById('canceledit').style.display='';
@@ -1365,6 +1402,7 @@ function cancelEdit(){
   document.getElementById('qty').value='1';
   setUnit('');
   document.getElementById('expiry').value='';
+  syncExpiryState();
   document.getElementById('kind').value='raw';
   document.getElementById('addbtn').textContent='Add';
   document.getElementById('canceledit').style.display='none';
@@ -1420,6 +1458,7 @@ async function add(){
   document.getElementById('qty').value='1';
   setUnit('');
   document.getElementById('expiry').value='';
+  syncExpiryState();
   await load();
   showToast('✅ Added '+name+' ('+payload.qty+(payload.unit?' '+payload.unit:'')+
     ') to '+payload.location);
@@ -1474,9 +1513,9 @@ async function genIcon(id,btn){
   const old=btn.textContent; btn.disabled=true; btn.textContent='🎨 …';
   try{
     const r=await fetch('/api/items/'+id+'/icon',{method:'POST'});
-    if(r.ok){ toast('🎨 Icon applied'); await loadAll(); }
-    else{ const d=await r.json().catch(()=>({})); toast('⚠️ '+(d.error||'Icon failed')); btn.disabled=false; btn.textContent=old; }
-  }catch(e){ toast('⚠️ Icon failed'); btn.disabled=false; btn.textContent=old; }
+    if(r.ok){ showToast('🎨 Icon applied'); await loadAll(); }
+    else{ const d=await r.json().catch(()=>({})); showToast('⚠️ '+(d.error||'Icon failed')); btn.disabled=false; btn.textContent=old; }
+  }catch(e){ showToast('⚠️ Icon failed'); btn.disabled=false; btn.textContent=old; }
 }
 async function used(id){
   const i=items.find(x=>x.id===id);
@@ -1820,11 +1859,19 @@ def _b64u(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def _magnet_path(slot):
+    for ext in BG_EXTS:
+        path = os.path.join(HERE, f"magnet-{slot}{ext}")
+        if os.path.exists(path):
+            return path
+    return None
+
+
 def _magnet_list():
     out = []
     for i in range(6):
-        path = os.path.join(HERE, f"magnet-{i}.jpg")
-        if os.path.exists(path):
+        path = _magnet_path(i)
+        if path is not None:
             out.append({"slot": i, "v": int(os.path.getmtime(path))})
     return out
 
@@ -1862,31 +1909,37 @@ def _make_item_thumb(fpath, item_id):
         pass
     if src_stat.st_size <= 60000:
         return fpath
-    tmp = thumb + f".tmp{os.getpid()}-{threading.get_ident()}"
-    try:
-        from PIL import Image as _Image, ImageOps as _ImageOps
-        os.makedirs(os.path.dirname(thumb), exist_ok=True)
-        with _Image.open(fpath) as _orig:
-            _im = _ImageOps.exif_transpose(_orig)
-            if _im.mode in ("RGBA", "LA") or (
-                _im.mode == "P" and "transparency" in _im.info
-            ):
-                _rgba = _im.convert("RGBA")
-                _bg = _Image.new("RGB", _rgba.size, (255, 255, 255))
-                _bg.paste(_rgba, mask=_rgba.split()[3])
-                _im = _bg
-            elif _im.mode != "RGB":
-                _im = _im.convert("RGB")
-            _im.thumbnail((128, 128))
-            _im.save(tmp, "JPEG", quality=82)
-        os.replace(tmp, thumb)
-        return thumb
-    except Exception:
+    with _thumb_sem:
         try:
-            os.remove(tmp)
+            if os.stat(thumb).st_mtime_ns >= src_stat.st_mtime_ns:
+                return thumb
         except OSError:
             pass
-        return fpath
+        tmp = thumb + f".tmp{os.getpid()}-{threading.get_ident()}"
+        try:
+            from PIL import Image as _Image, ImageOps as _ImageOps
+            os.makedirs(os.path.dirname(thumb), exist_ok=True)
+            with _Image.open(fpath) as _orig:
+                _im = _ImageOps.exif_transpose(_orig)
+                if _im.mode in ("RGBA", "LA") or (
+                    _im.mode == "P" and "transparency" in _im.info
+                ):
+                    _rgba = _im.convert("RGBA")
+                    _bg = _Image.new("RGB", _rgba.size, (255, 255, 255))
+                    _bg.paste(_rgba, mask=_rgba.split()[3])
+                    _im = _bg
+                elif _im.mode != "RGB":
+                    _im = _im.convert("RGB")
+                _im.thumbnail((128, 128))
+                _im.save(tmp, "JPEG", quality=82)
+            os.replace(tmp, thumb)
+            return thumb
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return fpath
 
 def _b64u_dec(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -2127,7 +2180,7 @@ def _icon_png_uncached(size):
 MANIFEST = json.dumps({
     "name": "Fridge Tracker", "short_name": "Fridge",
     "start_url": "/", "scope": "/", "display": "standalone",
-    "background_color": "#f4f6f8", "theme_color": "#0b7285",
+    "background_color": "#1e293b", "theme_color": "#0b7285",
     "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
               {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
 }).encode()
@@ -2147,6 +2200,17 @@ self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks=>Promis
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   const path = new URL(e.request.url).pathname;
+  const isMedia = path.startsWith('/item-photo/') || path.startsWith('/magnet/') || path === '/background' || path.startsWith('/icon-');
+  if (isMedia) {
+    e.respondWith(caches.open('fridge-__VERSION__').then(c => c.match(e.request).then(hit => {
+      if (hit) return hit;
+      return fetch(e.request).then(r => {
+        if (r.ok) c.put(e.request, r.clone());
+        return r;
+      });
+    })));
+    return;
+  }
   e.respondWith(fetch(e.request,{cache:'no-store'}).then(r => {
     if (r.ok && (path === '/' || path === '/api/bootstrap')) {
       const copy = r.clone();
@@ -3140,21 +3204,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "not found"}, 404)
             fpath = _make_item_thumb(orig_fpath, item_id)
             try:
-                with open(fpath, "rb") as f:
-                    data = f.read()
-                st_ns = os.stat(fpath).st_mtime_ns
+                st = os.stat(fpath)
             except FileNotFoundError:
                 if fpath == orig_fpath:
                     return self._json({"error": "not found"}, 404)
+                fpath = orig_fpath
                 try:
-                    with open(orig_fpath, "rb") as f:
-                        data = f.read()
-                    st_ns = os.stat(orig_fpath).st_mtime_ns
+                    st = os.stat(fpath)
                 except FileNotFoundError:
                     return self._json({"error": "not found"}, 404)
-            etag = '"%x-%x"' % (len(data), st_ns)
+            etag = '"%x-%x"' % (st.st_size, st.st_mtime_ns)
             if self.headers.get("If-None-Match") == etag:
-                return self._send(304, "image/jpeg", b"", {"ETag": etag})
+                return self._send(304, "image/jpeg", b"",
+                                  {"ETag": etag, "Cache-Control": "private, max-age=86400"})
+            try:
+                with open(fpath, "rb") as f:
+                    data = f.read()
+            except FileNotFoundError:
+                return self._json({"error": "not found"}, 404)
             return self._send(200, "image/jpeg", data,
                               {"ETag": etag, "Cache-Control": "private, max-age=86400"})
         elif path == "/api/bootstrap":
@@ -3230,13 +3297,23 @@ class Handler(BaseHTTPRequestHandler):
                 slot = int(path.rsplit("/", 1)[1])
             except ValueError:
                 return self._json({"error": "not found"}, 404)
-            fpath = os.path.join(HERE, f"magnet-{slot}.jpg")
-            if slot < 0 or slot > 5 or not os.path.exists(fpath):
+            fpath = _magnet_path(slot) if 0 <= slot <= 5 else None
+            if fpath is None:
                 return self._json({"error": "not found"}, 404)
+            st = os.stat(fpath)
+            etag = '"%x-%x"' % (st.st_size, st.st_mtime_ns)
+            ctype = {".jpg": "image/jpeg", ".png": "image/png",
+                     ".webp": "image/webp"}[os.path.splitext(fpath)[1]]
+            if self.headers.get("If-None-Match") == etag:
+                self._headers(304, ctype, 0,
+                              {"ETag": etag,
+                               "Cache-Control": "private, max-age=86400"})
+                return
             with open(fpath, "rb") as f:
                 body = f.read()
-            self._headers(200, "image/jpeg", len(body),
-                          {"Cache-Control": "private, max-age=86400"})
+            self._headers(200, ctype, len(body),
+                          {"ETag": etag,
+                           "Cache-Control": "private, max-age=86400"})
             self.wfile.write(body)
         elif path == "/api/history.xlsx":
             if not self._cookie_authed():
@@ -3935,6 +4012,17 @@ class Handler(BaseHTTPRequestHandler):
             door = _door_path()
             if door is not None:
                 os.remove(door)
+            return self._json({"ok": True})
+        if len(parts) == 3 and parts[:2] == ["api", "magnet"] and parts[2].isdigit():
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            slot = int(parts[2])
+            if slot < 0 or slot > 5:
+                return self._json({"error": "bad slot"}, 400)
+            for ext in BG_EXTS:
+                p = os.path.join(HERE, f"magnet-{slot}{ext}")
+                if os.path.exists(p):
+                    os.remove(p)
             return self._json({"ok": True})
         if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"], ["api", "staples"]) and parts[2].isdigit():
             table = {"presets": "presets", "shopping": "shopping", "staples": "staples"}[parts[1]]

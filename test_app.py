@@ -64,6 +64,8 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                     path.unlink()
         for path in self.root.glob("item-*.jpg"):
             path.unlink()
+        for path in self.root.glob("magnet-*.*"):
+            path.unlink()
         thumbs_dir = self.root / "thumbs"
         if thumbs_dir.exists():
             for path in thumbs_dir.iterdir():
@@ -323,7 +325,50 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         script = app.SERVICE_WORKER.decode("utf-8")
         self.assertIn("fridge-", script)
         self.assertIn("/api/bootstrap", script)
-        self.assertIn("/api/bootstrap", script)
+        self.assertIn("/item-photo/", script)
+        self.assertIn("c.match(e.request)", script)
+
+    def test_magnet_upload_etag_and_cookie_scoped_delete(self):
+        jpeg = (b"\xff\xd8\xff\xc0" + struct.pack(">H", 17) + b"\x08" +
+                struct.pack(">HH", 100, 100) + b"\x03" + b"\x01\x11\x00" * 3 + b"\xff\xd9")
+        status, _, body = self.request(
+            "POST", "/api/magnet/2", jpeg, {"Content-Type": "image/jpeg"})
+        self.assertEqual(status, 201, body)
+        status, headers, data = self.request("GET", "/magnet/2")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, jpeg)
+        etag = headers.get("ETag") or headers.get("etag")
+        self.assertTrue(etag)
+        status304, _, body304 = self.request(
+            "GET", "/magnet/2", headers={"If-None-Match": etag})
+        self.assertEqual(status304, 304)
+        self.assertEqual(body304, b"")
+
+        # Bearer API token must not delete magnets; invalid slot returns 400.
+        app.API_TOKEN = "test-api-token"
+        status, _, _ = self.request(
+            "DELETE", "/api/magnet/2", headers={"Authorization": "Bearer test-api-token"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request("DELETE", "/api/magnet/9")[0], 400)
+
+        status, _, _ = self.request("DELETE", "/api/magnet/2")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
+
+    def test_v530_mobile_pwa_guards(self):
+        self.assertEqual(app.APP_VERSION, "5.30")
+        self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
+        self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
+        self.assertNotIn("Remove door photo", app.PAGE)
+        self.assertNotIn('id="doorfile"', app.PAGE)
+        self.assertIn("window.scrollTo(0, 0)", app.PAGE)
+        self.assertIn("showToast('🛒 Added '+i.name+' to shopping list')", app.PAGE)
+        self.assertNotIn("toast('🎨", app.PAGE)
+        self.assertIn("#refresh-btn{background:var(--ghost-bg)", app.PAGE)
+        self.assertIn("No expiry date", app.PAGE)
+        self.assertNotIn("border:2px solid #f59e0b", app.PAGE)
+        self.assertIn('"background_color": "#1e293b"', app.MANIFEST.decode("utf-8"))
+        self.assertIn("html.doors-wait{background:#1e293b}", app.PAGE)
 
 
 if __name__ == "__main__":
