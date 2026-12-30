@@ -15,6 +15,7 @@ avoid waste with expiry tracking, and know what to cook with.
 - Item kinds with color coding: 🥬 raw, 🍲 cooked leftover (orange),
   🧴 household/non-food (grey)
 - Expiry pills (📅 normal, ⏰ ≤3 days, ☠️ expired with pulsing red alert),
+  an urgent strip (☠️ expired / ⏰ expiring soon, tap to filter),
   search, location/kind filters, sort by expiry/name/recent
 - Auto emoji icons, optional per-item photo, +/− quantity, edit, undo,
   duplicate-merge with confirmation, quantity-to-zero delete prompt
@@ -32,7 +33,9 @@ avoid waste with expiry tracking, and know what to cook with.
 
 **Shopping & cooking**
 - Shopping list grouped by store section; tap **Need** on an item,
-  **Bought ✓** moves it into inventory
+  **Bought ✓** confirms, then moves it into inventory inheriting
+  location/unit/kind from past items or presets, with a sensible
+  expiry estimate by store section
 - ⭐ Staples: auto-add to the shopping list when stock runs low
 - 🍳 Cook from what we have — pick a cuisine, use all ingredients or
   select specific ones, get dish ideas that use soon-to-expire items first
@@ -42,7 +45,9 @@ avoid waste with expiry tracking, and know what to cook with.
   notifications** for items expiring within 2 days
 - Splash screen over your background photo, tap animations,
   refresh button with last-refresh time
-- Settings: background photo + dim, accent color, time zone,
+- 🌗 Dark mode (follows your phone, or force Light/Dark per device),
+  glass cards over your photo, iOS-style bottom tab bar
+- Settings: appearance, background photo + dim, accent color, time zone,
   CSV export, database backup, change password
 - 📊 Consumption history: every removed item is logged
   (used up / zero / ☠️ expired-wasted) for later analysis
@@ -52,8 +57,10 @@ avoid waste with expiry tracking, and know what to cook with.
 
 - Single Python file (`app.py`), standard library only — no `pip install`
 - SQLite database beside the app; photos and settings stored on the Pi
-- Password login (30-day cookie, rate-limited), security headers,
-  request-size caps, input validation throughout
+- Password login (30-day cookie, rate-limited), CSP/security headers,
+  CSRF origin checks, request-size caps, input validation throughout;
+  the API token is scoped away from admin routes (password, backup,
+  settings, push)
 - AI scanning uses the Gemini free tier with on-Pi Tesseract OCR as
   fallback; without an API key everything still works via OCR/manual
 
@@ -106,8 +113,9 @@ sudo apt install -y python3-cryptography tesseract-ocr zbar-tools
 The Pi pulls the latest `app.py` from this repo:
 
 ```bash
-fridge-update   # downloads, syntax-checks, backs up, restarts,
-                # health-checks, rolls back on failure
+fridge-update   # downloads over HTTPS, syntax-checks, atomically
+                # replaces, restarts, health-checks /healthz,
+                # rolls back on failure
 ```
 
 Updates replace code only — inventory, photos, settings, and secrets
@@ -118,7 +126,18 @@ are untouched. Database migrations are additive.
 - `fridge.db` — items, shopping, presets, staples, history, settings
 - `backups/` — daily snapshots, 14 kept (same SD card: protects against
   mistakes, not card failure — download a backup from Settings monthly)
-- CSV export available in Settings
+- CSV export available in Settings (UTF-8 BOM, so Excel reads
+  Vietnamese item names correctly)
+
+## Tests
+
+```bash
+python3 -m unittest -v test_app.py
+```
+
+Regression suite covering auth scoping, CSRF, XSS escaping, image
+dimension caps, backup integrity, rate limiting, and Vietnamese parsing.
+Uses a temporary database; never touches a real `fridge.db`.
 
 ## License / attribution
 
