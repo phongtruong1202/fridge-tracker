@@ -39,10 +39,13 @@ else
   fi
 fi
 
+HEALTH_BODY=""
 health_check() {
-  local url
+  local url body
   for url in "${HEALTH_URLS[@]}"; do
-    if curl -fsS --max-time 3 "$url" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+    body="$(curl -fsS --max-time 3 "$url" 2>/dev/null || true)"
+    if printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+      HEALTH_BODY="$body"
       echo "$url"
       return 0
     fi
@@ -97,7 +100,13 @@ sudo systemctl restart fridge-tracker
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if HEALTHY_URL="$(health_check)"; then
     DEPLOYED=0
-    echo "Updated and healthy at $HEALTHY_URL."
+    VERSION="$(printf '%s' "$HEALTH_BODY" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    UPDATED="$(printf '%s' "$HEALTH_BODY" | sed -n 's/.*"updated"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    if [[ -n "$VERSION" ]]; then
+      echo "Updated to Fridge Tracker v$VERSION (built $UPDATED) and healthy."
+    else
+      echo "Updated and healthy at $HEALTHY_URL."
+    fi
     exit 0
   fi
   sleep 1

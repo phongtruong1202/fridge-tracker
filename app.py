@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.11"
-APP_UPDATED = "2026-12-29 22:55 PST"
+APP_VERSION = "5.12"
+APP_UPDATED = "2026-12-29 23:03 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -2776,7 +2776,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with db() as conn:
                     conn.execute("SELECT 1 FROM items LIMIT 1")
-                return self._json({"ok": True})
+                return self._json({"ok": True, "version": APP_VERSION, "updated": APP_UPDATED})
             except Exception as e:
                 return self._json({"ok": False, "error": type(e).__name__}, 500)
         path = urlparse(self.path).path
