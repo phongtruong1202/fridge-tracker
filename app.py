@@ -101,7 +101,9 @@ def _parse_item(d):
         datetime.strptime(expiry, "%Y-%m-%d")
     except ValueError:
         expiry = ""
-    kind = "cooked" if str(d.get("kind") or "").lower() == "cooked" else "raw"
+    kind = str(d.get("kind") or "raw").lower()
+    if kind not in ("raw", "cooked", "household"):
+        kind = "raw"
     if kind == "cooked" and not expiry:
         expiry = (_today() + timedelta(days=3)).isoformat()
     return (name[:100], qty, unit, location, expiry, _today().isoformat(), kind)
@@ -300,6 +302,10 @@ PAGE = """<!doctype html>
   .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
   .item.cooked{background:rgba(249,115,22,.14);border-left:5px solid #f97316;
     border-radius:8px;padding-left:6px}
+  .item.household{background:rgba(100,116,139,.14);border-left:5px solid #64748b;
+    border-radius:8px;padding-left:6px}
+  .household-badge{background:#64748b;color:#fff;font-size:11px;border-radius:8px;
+    padding:1px 7px;margin-left:6px;vertical-align:2px}
   .cooked-badge{background:#f97316;color:#fff;font-size:11px;border-radius:8px;
     padding:1px 7px;margin-left:6px;vertical-align:2px}
   #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:50;
@@ -314,9 +320,14 @@ PAGE = """<!doctype html>
 <div id="dimmer"></div>
 <header style="display:flex;justify-content:space-between;align-items:center">
 <h1>🧊 Fridge Tracker</h1>
-<button onclick="refreshPage(this)" aria-label="Refresh" title="Refresh"
-  style="background:rgba(255,255,255,.2);border:none;color:#fff;font-size:20px;
-  width:40px;height:40px;border-radius:12px;cursor:pointer">⟳</button></header>
+<button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh"
+  style="background:rgba(255,255,255,.22);border:none;color:#fff;
+  width:44px;height:44px;border-radius:14px;cursor:pointer;display:flex;
+  align-items:center;justify-content:center">
+<svg id="refresh-icon" width="24" height="24" viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+</button></header>
 <main>
   <div class="tabs">
     <button id="tab-inv" class="on" onclick="show('inv')">Inventory</button>
@@ -367,10 +378,11 @@ PAGE = """<!doctype html>
       </select>
     </div>
     <div class="row" style="margin-top:8px">
-      <select id="location"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option></select>
+      <select id="location"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option><option>Counter</option><option>Cabinet</option><option>Bathroom</option><option>Household</option></select>
       <select id="kind" aria-label="Raw or cooked">
         <option value="raw">🥬 Raw</option>
         <option value="cooked">🍲 Cooked leftover</option>
+        <option value="household">🧴 Household / non-food</option>
       </select>
       <input id="expiry" type="date" aria-label="Expiry date">
       <button id="addbtn" onclick="add()">Add</button>
@@ -436,7 +448,10 @@ PAGE = """<!doctype html>
     <select id="filter-loc" onchange="render()" aria-label="Filter by location">
       <option value="">All locations</option><option>Fridge</option>
       <option>Freezer</option><option>Door</option><option>Pantry</option>
+      <option>Counter</option><option>Cabinet</option><option>Bathroom</option>
+      <option>Household</option>
       <option value="cooked">🍲 Leftovers only</option>
+      <option value="household">🧴 Household only</option>
     </select>
     <select id="sort-by" onchange="render()" aria-label="Sort items">
       <option value="expiry">Sort: expiry</option>
@@ -556,7 +571,7 @@ PAGE = """<!doctype html>
     </div>
   </div>
 </main>
-<div id="toast"><span id="toast-text"></span><button onclick="doUndo()">Undo</button></div>
+<div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
 <script>
 let items=[], presets=[], shopping=[], staples=[], editingId=null;
 function showSub(k){
@@ -717,9 +732,20 @@ function setExpiry(days){
   el.value=`${y}-${m}-${day}`;
 }
 async function refreshPage(btn){
-  btn.style.transition='transform .6s'; btn.style.transform='rotate(360deg)';
+  const icon=document.getElementById('refresh-icon');
+  icon.style.transition='transform .7s ease';
+  icon.style.transform='rotate(360deg)';
+  btn.disabled=true;
   await load();
-  setTimeout(()=>{btn.style.transition='none';btn.style.transform='';},650);
+  btn.disabled=false;
+  const t=document.getElementById('toast');
+  document.getElementById('toast-undo').style.display='none';
+  document.getElementById('toast-text').textContent=
+    'Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'});
+  t.style.display='flex';
+  clearTimeout(undoTimer);
+  undoTimer=setTimeout(()=>{t.style.display='none';},2000);
+  setTimeout(()=>{icon.style.transition='none';icon.style.transform='';},720);
 }
 async function load(){ const r=await fetch('/api/items'); if(r.status===401){location.reload();return;} items=await r.json(); render(); }
 async function loadAll(){
@@ -824,18 +850,23 @@ function render(){
   const fl=document.getElementById('filter-loc').value;
   const sb=document.getElementById('sort-by').value;
   let shown=items.filter(i=>i.name.toLowerCase().includes(q));
-  if(fl==='cooked') shown=shown.filter(i=>i.kind==='cooked');
+  if(fl==='cooked'||fl==='household') shown=shown.filter(i=>i.kind===fl);
   else if(fl) shown=shown.filter(i=>i.location===fl);
   if(sb==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
   else if(sb==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
   else shown=[...shown].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999'));
   const el=document.getElementById('list');
   if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Tap ＋ Add to add your first item.</div>'; return; }
-  el.innerHTML=shown.map(i=>`
-    <div class="item${i.kind==='cooked'?' cooked':''}">
+  const locOrder=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'];
+  const locIcon={Fridge:'🧊',Freezer:'❄️',Door:'🚪',Pantry:'🥫',Counter:'🍎',Cabinet:'🗄️',Bathroom:'🪥',Household:'🧴'};
+  const groups=locOrder.filter(loc=>shown.some(i=>i.location===loc));
+  const rest=shown.filter(i=>!locOrder.includes(i.location));
+  if(rest.length) groups.push('Other');
+  const rowHtml=i=>`
+    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}">
       ${itemIcon(i)}
-      <div class="grow"><div class="name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
-      <div class="meta">${esc(i.location)}${expiryHtml(i.expiry)}</div></div>
+      <div class="grow"><div class="name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
+      <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
       <div class="qtyctl">
         <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
         <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
@@ -846,7 +877,12 @@ function render(){
         <button class="need" onclick="need(${i.id})">Need</button>
         <button class="danger" onclick="used(${i.id})">Used up</button>
       </div>
-    </div>`).join('');
+    </div>`;
+  el.innerHTML=groups.map(loc=>{
+    const rows=loc==='Other'?rest:shown.filter(i=>i.location===loc);
+    return `<div style="font-weight:700;color:#64748b;margin:14px 0 4px">
+      ${locIcon[loc]||'📦'} ${loc} (${rows.length})</div>`+rows.map(rowHtml).join('');
+  }).join('');
 }
 function edit(id){
   const i=items.find(x=>x.id===id); if(!i) return;
@@ -855,7 +891,7 @@ function edit(id){
   document.getElementById('name').value=i.name;
   document.getElementById('qty').value=i.qty;
   setUnit(i.unit);
-  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry'].includes(i.location)?i.location:'Fridge';
+  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(i.location)?i.location:'Fridge';
   document.getElementById('expiry').value=i.expiry||'';
   document.getElementById('kind').value=i.kind||'raw';
   document.getElementById('addbtn').textContent='Save changes';
@@ -941,6 +977,7 @@ let undoItem=null, undoTimer=null;
 function showUndo(item){
   undoItem=item;
   document.getElementById('toast-text').textContent=item.name+' removed.';
+  document.getElementById('toast-undo').style.display='';
   const t=document.getElementById('toast'); t.style.display='flex';
   clearTimeout(undoTimer);
   undoTimer=setTimeout(()=>{t.style.display='none';undoItem=null;},7000);
@@ -1599,7 +1636,7 @@ def _today():
     return _now().date()
 
 
-LOCATIONS = ("Fridge", "Freezer", "Pantry", "Door")
+LOCATIONS = ("Fridge", "Freezer", "Door", "Pantry", "Counter", "Cabinet", "Bathroom", "Household")
 GEMINI_KEY_FILE = os.path.join(HERE, "gemini_key.txt")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
@@ -1650,7 +1687,7 @@ RECEIPT_AI_PROMPT = (
     "This is a grocery receipt photo. Extract only food/grocery items "
     "(skip bags, coupons, subtotal, tax, total, payment lines). Reply with "
     'JSON only: {"items":[{"name":"clean short name","qty":1,"unit":"Pcs",'
-    '"location":"Fridge, Freezer, Pantry, or Door","expiry_days":7,"price":0.0}]}. '
+    '"location":"Fridge, Freezer, Door, Pantry, Counter, Cabinet, Bathroom, or Household","expiry_days":7,"price":0.0}]}. '
     "unit one of Pcs,lb,oz,kg,g,ml,L,gallon,pack,bag,box,bottle,can,jar,"
     "carton,tray,tub,loaf,bunch,dozen. expiry_days is your estimate of "
     "typical shelf life. If no items, return {\"items\":[]}.")

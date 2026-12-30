@@ -167,3 +167,9 @@ shopping grouped by store section.
 
 v4.4 barcode scan (zbar-tools on Pi) + Open Food Facts lookup
 (free, no key; attribution in Settings), prefills add form.
+
+v4.5 refresh icon redrawn (SVG) with spin + "Updated HH:MM:SS" toast;
+locations add Counter/Cabinet/Bathroom/Household; kind adds household
+(non-food, grey highlight/badge, filter).
+
+v4.6 inventory grouped by location category with icon + count headers.
