@@ -215,7 +215,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
 
     def test_service_worker_caches_app_shell_and_bootstrap(self):
         script = app.SERVICE_WORKER.decode("utf-8")
-        self.assertIn("fridge-v1", script)
+        self.assertIn("fridge-", script)
         self.assertIn("/api/bootstrap", script)
         self.assertIn("/api/bootstrap", script)
 

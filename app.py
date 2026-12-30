@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.17"
-APP_UPDATED = "2026-12-29 23:41 PST"
+APP_VERSION = "5.18"
+APP_UPDATED = "2026-12-29 23:49 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -475,6 +475,7 @@ PAGE = """<!doctype html>
 
   header{background:color-mix(in srgb,var(--accent) 28%,var(--bar))}
   .tabs button{white-space:nowrap}
+  .t-label{white-space:nowrap}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -498,9 +499,9 @@ PAGE = """<!doctype html>
 <span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
 <main>
   <div class="tabs">
-    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico">🧊</span>Inventory (<span id="itemcount">0</span>)</button>
+    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico">🧊</span><span class="t-label">Inventory (<span id="itemcount">0</span>)</span></button>
     <button id="tab-add" onclick="show('add')"><span class="t-ico">＋</span>Add</button>
-    <button id="tab-shop" onclick="show('shop')"><span class="t-ico">🛒</span>Shop (<span id="shopcount">0</span>)</button>
+    <button id="tab-shop" onclick="show('shop')"><span class="t-ico">🛒</span><span class="t-label">Shop (<span id="shopcount">0</span>)</span></button>
     <button id="tab-set" onclick="show('set')"><span class="t-ico">⚙️</span>Settings</button>
   </div>
   <div id="view-inv">
@@ -695,8 +696,8 @@ PAGE = """<!doctype html>
         <p>Export the inventory as a spreadsheet file, or download a full backup.
         Auto-backup runs daily on the Pi (keeps 14 days). Last: <span id="last-backup">—</span></p>
         <div class="row">
-          <button class="ghost" onclick="location.href='/api/export.csv'">Export CSV</button>
-          <button class="ghost" onclick="location.href='/api/backup.db'">Backup database</button>
+          <button class="ghost" onclick="downloadFile('/api/export.csv','fridge-inventory.csv')">Export CSV</button>
+          <button class="ghost" onclick="downloadFile('/api/backup.db','fridge-backup.db')">Backup database</button>
         </div>
       </div>
       <div class="setting">
@@ -1524,9 +1525,23 @@ async function previewHist(){
      <div class="meta">${h.qty} ${esc(h.unit)} · ${esc(h.location)} · ${esc(h.added)} → ${esc(h.removed)} · ${esc(h.reason)}${h.wasted?' · <span class="expired">wasted</span>':''}</div></div></div>`
   ).join('')||'<div class="empty">No rows match these filters.</div>';
 }
-function exportHist(){
-  window.location.href='/api/history.xlsx?'+histParams();
+async function downloadFile(url,name){
+  try{
+    const r=await fetch(url);
+    if(!r.ok) throw new Error('download failed');
+    const blob=await r.blob();
+    const file=new File([blob],name,{type:blob.type||'application/octet-stream'});
+    if(navigator.canShare&&navigator.canShare({files:[file]})){
+      await navigator.share({files:[file],title:name});
+      return;
+    }
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob); a.download=name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+  }catch(e){ if(e.name!=='AbortError') toast('⚠️ Download failed'); }
 }
+function exportHist(){ downloadFile('/api/history.xlsx?'+histParams(),'fridge-history.xlsx'); }
 function toggleQuick(){
   const b=document.getElementById('quick-box');
   const open=b.style.display==='none';
@@ -1914,14 +1929,14 @@ MANIFEST = json.dumps({
 
 SERVICE_WORKER = b"""
 self.addEventListener('install', e => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!=='fridge-__VERSION__').map(k=>caches.delete(k)))).then(()=>clients.claim())));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   const path = new URL(e.request.url).pathname;
   e.respondWith(fetch(e.request).then(r => {
     if (r.ok && (path === '/' || path === '/api/bootstrap')) {
       const copy = r.clone();
-      caches.open('fridge-v1').then(c => c.put(e.request, copy));
+      caches.open('fridge-__VERSION__').then(c => c.put(e.request, copy));
     }
     return r;
   }).catch(() => caches.match(e.request)));
@@ -2875,7 +2890,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.webmanifest":
             return self._send(200, "application/manifest+json", MANIFEST)
         if path == "/sw.js":
-            return self._send(200, "text/javascript", SERVICE_WORKER,
+            return self._send(200, "text/javascript", SERVICE_WORKER.replace(b"__VERSION__", APP_VERSION.encode()),
                               {"Service-Worker-Allowed": "/"})
         if path in ("/icon-192.png", "/icon-512.png"):
             size = 192 if "192" in path else 512
