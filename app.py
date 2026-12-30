@@ -326,13 +326,30 @@ PAGE = """<!doctype html>
     button,.item,.card,#toast{transition:none;animation:none}
     button:active{transform:none}
   }
+  header,main{transition:opacity .8s ease}
+  body.splash header,body.splash main{opacity:0;pointer-events:none}
+  #splash{position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;gap:10px;color:#fff;
+    text-shadow:0 2px 14px rgba(0,0,0,.55);transition:opacity .8s ease;cursor:pointer}
+  #splash .logo{font-size:64px;animation:fadeSlide .7s ease both}
+  #splash .title{font-size:30px;font-weight:700;animation:fadeSlide .7s .15s ease both}
+  #splash .sub{font-size:14px;opacity:.9;animation:fadeSlide .7s .3s ease both}
+  body:not(.splash) #splash{opacity:0;pointer-events:none}
+  @media (prefers-reduced-motion:reduce){header,main,#splash{transition:none}}
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
-</style></head><body>
+</style></head><body class="splash">
 <div id="dimmer"></div>
+<div id="splash" onclick="endSplash()">
+  <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
+  <button class="sub" style="background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.5);
+    color:#fff;border-radius:999px;padding:10px 22px;font-size:16px;cursor:pointer">
+    Open inventory <span class="chevron">▶</span></button>
+</div>
 <header style="display:flex;justify-content:space-between;align-items:center">
 <h1>🧊 Fridge Tracker</h1>
+<div style="display:flex;flex-direction:column;align-items:center;gap:2px">
 <button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh"
   style="background:rgba(255,255,255,.22);border:none;color:#fff;
   width:44px;height:44px;border-radius:14px;cursor:pointer;display:flex;
@@ -340,7 +357,8 @@ PAGE = """<!doctype html>
 <svg id="refresh-icon" width="24" height="24" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-</button></header>
+</button>
+<span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
 <main>
   <div class="tabs">
     <button id="tab-inv" class="on" onclick="show('inv')">Inventory</button>
@@ -760,12 +778,20 @@ async function refreshPage(btn){
   undoTimer=setTimeout(()=>{t.style.display='none';},2000);
   setTimeout(()=>{icon.style.transition='none';icon.style.transform='';},720);
 }
+let splashDone=false;
+function endSplash(){
+  if(splashDone) return; splashDone=true;
+  document.body.classList.remove('splash');
+  setTimeout(()=>{const sp=document.getElementById('splash'); if(sp) sp.remove();},900);
+}
 async function load(){ const r=await fetch('/api/items'); if(r.status===401){location.reload();return;} items=await r.json(); render(); }
 async function loadAll(){
   const r=await fetch('/api/bootstrap');
   if(r.status===401){location.reload();return;}
   const d=await r.json();
   items=d.items; presets=d.presets; shopping=d.shopping; staples=d.staples||[]; renderStaples();
+  document.getElementById('last-updated').textContent='last refresh at '+
+    new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
   render(); renderPresets(); renderShop(); applySettings(d.settings);
 }
 function applySettings(st){
@@ -858,6 +884,12 @@ async function pickPhoto(input){
   document.getElementById('photo-state').textContent='photo ready ✓';
   input.value='';
 }
+function toggleCat(loc){
+  const c=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
+  c[loc]=!c[loc];
+  localStorage.setItem('collapsedCats',JSON.stringify(c));
+  render();
+}
 function render(){
   const q=document.getElementById('search').value.toLowerCase();
   const fl=document.getElementById('filter-loc').value;
@@ -891,10 +923,15 @@ function render(){
         <button class="danger" onclick="used(${i.id})">Used up</button>
       </div>
     </div>`;
+  const collapsed=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
   el.innerHTML=groups.map(loc=>{
     const rows=loc==='Other'?rest:shown.filter(i=>i.location===loc);
-    return `<div style="font-weight:700;color:#64748b;margin:14px 0 4px">
-      ${locIcon[loc]||'📦'} ${loc} (${rows.length})</div>`+rows.map(rowHtml).join('');
+    const open=!collapsed[loc];
+    return `<button class="expand-head" aria-expanded="${open}"
+      onclick="toggleCat('${loc}')" style="font-size:16px;margin-top:12px">
+      <span>${locIcon[loc]||'📦'} ${loc} (${rows.length})</span>
+      <span class="chevron">▶</span></button>`+
+      (open?rows.map(rowHtml).join(''):'');
   }).join('');
 }
 function edit(id){

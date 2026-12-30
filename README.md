@@ -176,3 +176,10 @@ v4.6 inventory grouped by location category with icon + count headers.
 
 v4.7 tap/press feedback + fade-slide entrances (transform/opacity
 only, respects prefers-reduced-motion).
+
+v4.8 small last-updated time under refresh button.
+
+v4.9 splash screen: background + logo first (~1.6s or tap), UI fades in.
+
+v5.0 category groups expandable/collapsible, state remembered per phone.
+Splash stays until Open inventory tapped.
