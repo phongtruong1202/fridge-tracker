@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.30"
-APP_UPDATED = "2026-12-30 13:45 PST"
+APP_VERSION = "5.31"
+APP_UPDATED = "2026-12-30 14:40 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -336,8 +336,6 @@ PAGE = """<!doctype html>
   .row .wide{flex:2.2}
   button{background:var(--accent);color:#fff;border:0;font-weight:600;cursor:pointer}
   button.ghost{background:var(--soft);color:var(--accent);border:1px solid var(--accent)}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) button.ghost{color:#7dd3fc;border-color:#7dd3fc}}
-  :root[data-theme="dark"] button.ghost{color:#7dd3fc;border-color:#7dd3fc}
   button.danger{background:#e03131}
   .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
   .actions{display:none;gap:8px;width:100%;justify-content:flex-end}
@@ -357,8 +355,6 @@ PAGE = """<!doctype html>
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
   .chips span{font-size:13px;color:var(--muted);margin-right:2px}
   .chip{flex:0 0 auto;font-size:14px;padding:6px 12px;border-radius:999px;background:var(--soft);color:#0b7285;font-weight:600}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .chip{color:#7dd3fc}}
-  :root[data-theme="dark"] .chip{color:#7dd3fc}
   .chip.clear{background:#f1f5f9;color:#475569}
   #search{width:100%;box-sizing:border-box;margin-bottom:12px}
   .tabs{position:fixed;left:0;right:0;bottom:0;z-index:40;display:flex;gap:8px;
@@ -375,8 +371,6 @@ PAGE = """<!doctype html>
   .urgent-pill.on-exp{background:#dc2626;color:#fff}
   .urgent-pill.on-soon{background:#d9480f;color:#fff}
   .tabs button{flex:1;background:var(--soft);color:var(--accent)}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tabs button:not(.on){color:#7dd3fc}}
-  :root[data-theme="dark"] .tabs button:not(.on){color:#7dd3fc}
   .tabs button.on{background:var(--accent);color:#fff}
   .subtabs{display:flex;background:var(--card);border-radius:12px;padding:4px;margin-bottom:12px}
   .subtabs button{flex:1;background:transparent;color:#475569;border-radius:9px;padding:9px}
@@ -616,14 +610,16 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="setExpiry(14)">+2w</button>
       <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
-      <button type="button" class="chip" onclick="savePreset()">★ Save as quick-add</button>
+    </div>
+    <div class="chips">
+      <button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Click to add Icon photo</button>
+      <button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save as quick-add</button>
       <input type="file" id="item-scan" accept="image/*" capture="environment"
         style="display:none" onchange="scanItem(this)">
       <input type="file" id="item-scan-file" accept="image/*"
         style="display:none" onchange="scanItem(this)">
       <input type="file" id="barcode-photo" accept="image/*" capture="environment"
         style="display:none" onchange="scanBarcode(this)">
-      <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button>
       <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
       <span id="photo-state" style="font-size:13px;color:var(--muted)"></span>
       <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
@@ -1708,14 +1704,18 @@ async function downloadFile(url,name){
     const blob=await r.blob();
     const file=new File([blob],name,{type:blob.type||'application/octet-stream'});
     if(navigator.canShare&&navigator.canShare({files:[file]})){
-      await navigator.share({files:[file],title:name});
-      return;
+      try{
+        await navigator.share({files:[file],title:name});
+        return;
+      }catch(se){
+        if(se&&se.name==='AbortError') return;
+      }
     }
     const a=document.createElement('a');
     a.href=URL.createObjectURL(blob); a.download=name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(()=>URL.revokeObjectURL(a.href),4000);
-  }catch(e){ if(e.name!=='AbortError') toast('⚠️ Download failed'); }
+  }catch(e){ if(!e||e.name!=='AbortError') showToast('⚠️ Download failed'); }
 }
 function exportHist(){ downloadFile('/api/history.xlsx?'+histParams(),'fridge-history.xlsx'); }
 function toggleQuick(){
@@ -2090,6 +2090,17 @@ def _notify_expiring(force=False):
 
 BACKUP_DIR = os.path.join(HERE, "backups")
 BACKUP_KEEP = 14
+
+
+def _last_backup_date():
+    """Return latest YYYY-MM-DD backup filename date in BACKUP_DIR, or ''."""
+    try:
+        dates = [f[7:-3] for f in os.listdir(BACKUP_DIR)
+                 if f.startswith("fridge-") and f.endswith(".db")
+                 and _valid_date(f[7:-3])]
+        return max(dates) if dates else ""
+    except OSError:
+        return ""
 
 
 def _auto_backup():
@@ -2595,13 +2606,13 @@ def _icon_work(item_id, name, force=False):
             exists = conn.execute("SELECT photo FROM items WHERE id=?",
                                   (item_id,)).fetchone()
             if not exists:
-                return
+                return False
             conn.execute("UPDATE items SET canonical=? WHERE id=?",
                          (canonical, item_id))
             conn.commit()
             has_photo = exists[0]
         if has_photo and not force:
-            return
+            return False
         # daily cap on paid generations (cache hits are free)
         if not os.path.exists(_icon_cache_path(canonical)):
             today = _today().isoformat()
@@ -2609,14 +2620,14 @@ def _icon_work(item_id, name, force=False):
                 if _icon_daily["day"] != today:
                     _icon_daily.update(day=today, count=0)
                 if _icon_daily["count"] >= ICON_DAILY_CAP:
-                    return
+                    return False
                 _icon_daily["count"] += 1
         cached = _generate_icon(canonical)
         if not cached:
-            return
+            return False
         dest = os.path.join(HERE, f"item-{item_id}.jpg")
         if os.path.exists(dest) and not force:
-            return
+            return False
         tmp = dest + f".tmp{threading.get_ident()}"
         with open(cached, "rb") as fsrc, open(tmp, "wb") as fdst:
             fdst.write(fsrc.read())
@@ -2625,14 +2636,15 @@ def _icon_work(item_id, name, force=False):
                                (item_id,)).fetchone()
             if not row or (row[0] and not force):
                 os.remove(tmp)
-                return
+                return False
             os.replace(tmp, dest)
             _remove_thumb(item_id)
             conn.execute("UPDATE items SET photo=? WHERE id=?",
                          (int(time.time()), item_id))
             conn.commit()
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _icon_worker():
@@ -2892,25 +2904,47 @@ def _history_rows(qs):
         return [dict(r) for r in conn.execute(sql, args)]
 
 
+_EXCEL_EPOCH = date(1899, 12, 30)
+_EXCEL_MIN_DATE = date(1900, 3, 1)
+
+
+def _excel_date_serial(val):
+    """Convert YYYY-MM-DD string to Excel 1900-system serial number, or None."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if len(s) != 10:
+        return None
+    try:
+        d = date.fromisoformat(s)
+    except ValueError:
+        return None
+    if d < _EXCEL_MIN_DATE:
+        return None
+    return (d - _EXCEL_EPOCH).days
+
+
+def _canonical_map_readonly():
+    """Read-only snapshot of canonical_map for export fallback. Never mutates DB."""
+    try:
+        with db() as conn:
+            return {r["name_norm"]: r["canonical"] for r in conn.execute(
+                "SELECT name_norm, canonical FROM canonical_map")}
+    except Exception:
+        return {}
+
+
 def _xlsx_bytes(rows):
     """Minimal real .xlsx (zip of XML), stdlib only."""
     import zipfile
     from xml.sax.saxutils import escape as xesc
     cols = ["name", "canonical", "qty", "unit", "location", "expiry",
             "added", "removed", "reason", "wasted"]
-    def cell(ref, val):
-        if val is None:
-            val = ""
-        if isinstance(val, (int, float)):
-            if isinstance(val, float) and not math.isfinite(val):
-                val = ""
-            else:
-                return f'<c r="{ref}"><v>{val}</v></c>'
-        text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(val))
-        if text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
-            text = "'" + text
-        return (f'<c r="{ref}" t="inlineStr"><is>'
-                f'<t xml:space="preserve">{xesc(text)}</t></is></c>')
+    date_cols = {"expiry", "added", "removed"}
+    cmap = None
+    if any(not str(r.get("canonical") or "").strip() for r in rows):
+        cmap = _canonical_map_readonly()
+
     def colname(i):
         n = ""
         i += 1
@@ -2918,17 +2952,113 @@ def _xlsx_bytes(rows):
             i, r = divmod(i - 1, 26)
             n = chr(65 + r) + n
         return n
+
+    def str_cell(ref, val, style=0):
+        text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(val))
+        if style == 0 and text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+            text = "'" + text
+        s_attr = f' s="{style}"' if style else ""
+        return (f'<c r="{ref}"{s_attr} t="inlineStr"><is>'
+                f'<t xml:space="preserve">{xesc(text)}</t></is></c>')
+
+    def num_cell(ref, val, style=0):
+        s_attr = f' s="{style}"' if style else ""
+        return f'<c r="{ref}"{s_attr}><v>{val}</v></c>'
+
+    max_lens = [len(c) for c in cols]
     sheet_rows = []
-    sheet_rows.append("<row r=\"1\">" + "".join(
-        cell(colname(i) + "1", c) for i, c in enumerate(cols)) + "</row>")
+    sheet_rows.append('<row r="1">' + "".join(
+        str_cell(colname(i) + "1", c, style=1) for i, c in enumerate(cols)) + "</row>")
     for ri, row in enumerate(rows, start=2):
-        sheet_rows.append(f'<row r="{ri}">' + "".join(
-            cell(colname(i) + str(ri), row.get(c, ""))
-            for i, c in enumerate(cols)) + "</row>")
+        cells = []
+        for i, c in enumerate(cols):
+            ref = colname(i) + str(ri)
+            val = row.get(c, "")
+            if c == "canonical":
+                canon = str(val or "").strip()
+                if not canon:
+                    norm = _norm_name(row.get("name") or "")
+                    canon = (cmap.get(norm) if cmap else None) or norm
+                val = canon
+            if c in date_cols:
+                s = "" if val is None else str(val).strip()
+                if not s:
+                    continue
+                serial = _excel_date_serial(s)
+                if serial is not None:
+                    cells.append(num_cell(ref, serial, style=2))
+                else:
+                    cells.append(str_cell(ref, s))
+                continue
+            if val is None:
+                val = ""
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, float) and not math.isfinite(val):
+                    val = ""
+                else:
+                    cells.append(num_cell(ref, val))
+                    max_lens[i] = max(max_lens[i], len(str(val)))
+                    continue
+            text = str(val)
+            cells.append(str_cell(ref, text))
+            if len(text) > max_lens[i]:
+                max_lens[i] = len(text)
+        sheet_rows.append(f'<row r="{ri}">' + "".join(cells) + "</row>")
+
+    col_defs = []
+    for i, c in enumerate(cols):
+        width = 12 if c in date_cols else max(10, min(45, max_lens[i] + 3))
+        col_defs.append(
+            f'<col min="{i + 1}" max="{i + 1}" width="{width}" customWidth="1"/>')
+    max_row = 1 + len(rows)
+    auto_filter = (
+        f'<autoFilter ref="A1:{colname(len(cols) - 1)}{max_row}"/>'
+        if max_row >= 1 else ""
+    )
+
     sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
              '<worksheet xmlns="http://schemas.openxmlformats.org/'
-             'spreadsheetml/2006/main"><sheetData>' +
-             "".join(sheet_rows) + "</sheetData></worksheet>")
+             'spreadsheetml/2006/main">'
+             '<sheetViews><sheetView workbookViewId="0">'
+             '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+             '</sheetView></sheetViews>'
+             '<cols>' + "".join(col_defs) + '</cols>'
+             '<sheetData>' + "".join(sheet_rows) + '</sheetData>'
+             + auto_filter + '</worksheet>')
+    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<styleSheet xmlns="http://schemas.openxmlformats.org/'
+              'spreadsheetml/2006/main">'
+              '<numFmts count="1">'
+              '<numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>'
+              '</numFmts>'
+              '<fonts count="2">'
+              '<font><sz val="11"/><name val="Calibri"/></font>'
+              '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+              '</fonts>'
+              '<fills count="3">'
+              '<fill><patternFill patternType="none"/></fill>'
+              '<fill><patternFill patternType="gray125"/></fill>'
+              '<fill><patternFill patternType="solid">'
+              '<fgColor rgb="FFE7F5F7"/><bgColor indexed="64"/>'
+              '</patternFill></fill>'
+              '</fills>'
+              '<borders count="1">'
+              '<border><left/><right/><top/><bottom/><diagonal/></border>'
+              '</borders>'
+              '<cellStyleXfs count="1">'
+              '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'
+              '</cellStyleXfs>'
+              '<cellXfs count="3">'
+              '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+              '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
+              'applyFont="1" applyFill="1"/>'
+              '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" '
+              'applyNumberFormat="1"/>'
+              '</cellXfs>'
+              '<cellStyles count="1">'
+              '<cellStyle name="Normal" xfId="0" builtinId="0"/>'
+              '</cellStyles>'
+              '</styleSheet>')
     workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<workbook xmlns="http://schemas.openxmlformats.org/'
                 'spreadsheetml/2006/main" xmlns:r="http://schemas.'
@@ -2946,6 +3076,9 @@ def _xlsx_bytes(rows):
                'package/2006/relationships"><Relationship Id="rId1" '
                'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
                'relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+               '<Relationship Id="rId2" '
+               'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+               'relationships/styles" Target="styles.xml"/>'
                '</Relationships>')
     types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
@@ -2956,13 +3089,17 @@ def _xlsx_bytes(rows):
              'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
              '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
              '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
-             'worksheet+xml"/></Types>')
+             'worksheet+xml"/>'
+             '<Override PartName="/xl/styles.xml" ContentType="application/'
+             'vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+             '</Types>')
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", types)
         z.writestr("_rels/.rels", rels)
         z.writestr("xl/workbook.xml", workbook)
         z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/styles.xml", styles)
         z.writestr("xl/worksheets/sheet1.xml", sheet)
     return buf.getvalue()
 
@@ -3248,6 +3385,9 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM staples ORDER BY name COLLATE NOCASE")]
             settings.setdefault("timezone", "America/Los_Angeles")
             settings["server_time"] = _now().strftime("%a %b %d, %I:%M %p %Z")
+            disk_bak = _last_backup_date()
+            if disk_bak and disk_bak > (settings.get("last_backup") or ""):
+                settings["last_backup"] = disk_bak
             self._json({"items": items, "presets": presets, "staples": staples,
                         "shopping": shopping, "settings": settings})
         elif path == "/api/settings":
@@ -3261,6 +3401,9 @@ class Handler(BaseHTTPRequestHandler):
             out["has_door"] = door is not None
             out["door_version"] = int(os.path.getmtime(door)) if door else 0
             out["magnets"] = _magnet_list()
+            disk_bak = _last_backup_date()
+            if disk_bak and disk_bak > (out.get("last_backup") or ""):
+                out["last_backup"] = disk_bak
             self._json(out)
         elif path == "/background":
             bg = _bg_path()
@@ -3404,6 +3547,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/items/") and path.endswith("/icon"):
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
+            if not self._scan_allowed():
+                return self._json({"error": "Too many requests. Wait a few minutes."}, 429)
             try:
                 item_id = int(path.split("/")[3])
             except (ValueError, IndexError):
@@ -3413,11 +3558,7 @@ class Handler(BaseHTTPRequestHandler):
                                    (item_id,)).fetchone()
             if not row:
                 return self._json({"error": "not found"}, 404)
-            _icon_work(item_id, row[0], force=True)
-            with db() as conn:
-                chk = conn.execute("SELECT photo FROM items WHERE id=?",
-                                   (item_id,)).fetchone()
-            if chk and chk[0]:
+            if _icon_work(item_id, row[0], force=True):
                 return self._json({"ok": True})
             return self._json({"error": "icon generation failed (check Gemini key/billing or daily cap)"}, 502)
         if path.startswith("/api/items/") and path.endswith("/photo"):
@@ -3854,8 +3995,10 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if len(parts) == 4 and parts[:2] == ["api", "shopping"] and parts[2].isdigit() and parts[3] == "bought":
             with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM shopping WHERE id=?", (int(parts[2]),)).fetchone()
                 if row is None:
+                    conn.rollback()
                     return self._json({"error": "not found"}, 404)
                 preset = conn.execute(
                     "SELECT * FROM presets WHERE name=? COLLATE NOCASE", (row["name"],)).fetchone()

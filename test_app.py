@@ -15,7 +15,10 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 
 APP_PATH = Path(__file__).with_name("app.py")
@@ -52,9 +55,10 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         app.PASSWORD = "test-password-123"
         app.API_TOKEN = ""
         app._login_attempts.clear()
+        app._scan_attempts.clear()
         with app.db() as conn:
             for table in ("items", "shopping", "staples", "history", "learned_names",
-                          "settings", "push_subs"):
+                          "canonical_map", "settings", "push_subs"):
                 conn.execute(f"DELETE FROM {table}")
             conn.commit()
         backup_dir = Path(app.BACKUP_DIR)
@@ -356,19 +360,210 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.30")
+        self.assertEqual(app.APP_VERSION, "5.31")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
         self.assertNotIn('id="doorfile"', app.PAGE)
         self.assertIn("window.scrollTo(0, 0)", app.PAGE)
         self.assertIn("showToast('🛒 Added '+i.name+' to shopping list')", app.PAGE)
-        self.assertNotIn("toast('🎨", app.PAGE)
+        self.assertNotIn("toast('", app.PAGE)
+        self.assertNotIn("#7dd3fc", app.PAGE)
+        self.assertIn("if(se&&se.name==='AbortError') return;", app.PAGE)
         self.assertIn("#refresh-btn{background:var(--ghost-bg)", app.PAGE)
         self.assertIn("No expiry date", app.PAGE)
         self.assertNotIn("border:2px solid #f59e0b", app.PAGE)
         self.assertIn('"background_color": "#1e293b"', app.MANIFEST.decode("utf-8"))
         self.assertIn("html.doors-wait{background:#1e293b}", app.PAGE)
+
+    def test_history_xlsx_styles_dates_layout_and_canonical_fallback(self):
+        with app.db() as conn:
+            conn.execute(
+                "INSERT INTO canonical_map(name_norm, canonical) VALUES(?, ?)",
+                ("thit bo xay 80/20", "ground beef"))
+            conn.execute(
+                "INSERT INTO history(name,qty,unit,location,expiry,added,removed,reason,wasted,canonical) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("Thit Bo Xay 80/20", 1, "lb", "Fridge", "2027-01-05", "2026-12-20",
+                 "2026-12-30", "used_up", 0, ""))
+            conn.execute(
+                "INSERT INTO history(name,qty,unit,location,expiry,added,removed,reason,wasted,canonical) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("  Fresh   Coconut  ", 2, "Pcs", "Fridge", "", "2026-12-15",
+                 "2026-12-29", "used_up", 0, ""))
+            conn.execute(
+                "INSERT INTO history(name,qty,unit,location,expiry,added,removed,reason,wasted,canonical) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("=SUM(A1:A2) Very Long Product Name Exceeding Forty Five Characters Easily",
+                 2.5, "bag", "Pantry", "2026-12-27", "2026-12-10",
+                 "2026-12-28", "expired", 1, "custom canon"))
+            conn.commit()
+
+        status, _, body = self.request("GET", "/api/history.xlsx?sort=removed_desc")
+        self.assertEqual(status, 200)
+
+        ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+        ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+        with zipfile.ZipFile(io.BytesIO(body), "r") as z:
+            names = set(z.namelist())
+            self.assertIn("xl/styles.xml", names)
+            parsed = {name: ET.fromstring(z.read(name)) for name in names}
+
+        # Verify styles.xml registration in [Content_Types].xml and workbook.xml.rels.
+        ct_parts = {el.attrib.get("PartName"): el.attrib.get("ContentType")
+                    for el in parsed["[Content_Types].xml"].findall(f"{{{ns_ct}}}Override")}
+        self.assertEqual(
+            ct_parts.get("/xl/styles.xml"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")
+        wb_rel_targets = {el.attrib.get("Target")
+                          for el in parsed["xl/_rels/workbook.xml.rels"].findall(f"{{{ns_rel}}}Relationship")}
+        self.assertIn("styles.xml", wb_rel_targets)
+
+        # Verify styles.xml numFmt and 3 cellXfs.
+        styles_root = parsed["xl/styles.xml"]
+        num_fmts = styles_root.findall(f"{{{ns_main}}}numFmts/{{{ns_main}}}numFmt")
+        self.assertEqual(len(num_fmts), 1)
+        self.assertEqual(num_fmts[0].attrib.get("numFmtId"), "164")
+        self.assertEqual(num_fmts[0].attrib.get("formatCode"), "yyyy-mm-dd")
+        xfs = styles_root.findall(f"{{{ns_main}}}cellXfs/{{{ns_main}}}xf")
+        self.assertEqual(len(xfs), 3)
+        self.assertEqual(xfs[1].attrib.get("fontId"), "1")
+        self.assertEqual(xfs[2].attrib.get("numFmtId"), "164")
+
+        # Verify strict OOXML element order in sheet1.xml.
+        sheet_root = parsed["xl/worksheets/sheet1.xml"]
+        child_tags = [el.tag.rsplit("}", 1)[-1] for el in list(sheet_root)]
+        self.assertEqual(child_tags, ["sheetViews", "cols", "sheetData", "autoFilter"])
+
+        pane = sheet_root.find(f"{{{ns_main}}}sheetViews/{{{ns_main}}}sheetView/{{{ns_main}}}pane")
+        self.assertIsNotNone(pane)
+        self.assertEqual(pane.attrib.get("ySplit"), "1")
+        self.assertEqual(pane.attrib.get("topLeftCell"), "A2")
+        self.assertEqual(pane.attrib.get("state"), "frozen")
+
+        col_els = sheet_root.findall(f"{{{ns_main}}}cols/{{{ns_main}}}col")
+        self.assertEqual(len(col_els), 10)
+        widths = [int(el.attrib["width"]) for el in col_els]
+        self.assertEqual(widths[0], 45)  # long name clamped to 45
+        for idx in (5, 6, 7):  # expiry, added, removed
+            self.assertEqual(widths[idx], 12)
+        for w in widths:
+            self.assertGreaterEqual(w, 10)
+            self.assertLessEqual(w, 45)
+
+        auto_filter = sheet_root.find(f"{{{ns_main}}}autoFilter")
+        self.assertEqual(auto_filter.attrib.get("ref"), "A1:J4")
+
+        # Collect cells by ref.
+        cells = {}
+        for c in sheet_root.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row/{{{ns_main}}}c"):
+            cells[c.attrib["r"]] = c
+
+        def cell_text(ref):
+            t = cells[ref].find(f"{{{ns_main}}}is/{{{ns_main}}}t")
+            return t.text if t is not None else None
+
+        def cell_val(ref):
+            v = cells[ref].find(f"{{{ns_main}}}v")
+            return v.text if v is not None else None
+
+        # Row 1 headers styled with s="1".
+        for col_letter in "ABCDEFGHIJ":
+            self.assertEqual(cells[f"{col_letter}1"].attrib.get("s"), "1")
+            self.assertEqual(cells[f"{col_letter}1"].attrib.get("t"), "inlineStr")
+
+        # Canonical fallbacks & formula neutralization.
+        self.assertEqual(cell_text("B2"), "ground beef")
+        self.assertEqual(cell_text("B3"), "fresh coconut")
+        self.assertEqual(cell_text("B4"), "custom canon")
+        self.assertTrue(cell_text("A4").startswith("'=SUM("))
+
+        # Numeric qty & wasted.
+        self.assertNotIn("t", cells["C4"].attrib)
+        self.assertEqual(cell_val("C4"), "2.5")
+        self.assertNotIn("t", cells["J4"].attrib)
+        self.assertEqual(cell_val("J4"), "1")
+
+        # Real Excel date serials with s="2", blank expiry omitted.
+        epoch = date(1899, 12, 30)
+        for ref, iso in [("F2", "2027-01-05"), ("G2", "2026-12-20"), ("H2", "2026-12-30"),
+                         ("G3", "2026-12-15"), ("H3", "2026-12-29"),
+                         ("F4", "2026-12-27"), ("G4", "2026-12-10"), ("H4", "2026-12-28")]:
+            self.assertNotIn("t", cells[ref].attrib)
+            self.assertEqual(cells[ref].attrib.get("s"), "2")
+            self.assertEqual(int(cell_val(ref)), (date.fromisoformat(iso) - epoch).days)
+        self.assertNotIn("F3", cells)
+
+        # Database must not be mutated during export.
+        with app.db() as conn:
+            canon_vals = [r[0] for r in conn.execute(
+                "SELECT canonical FROM history ORDER BY removed DESC")]
+        self.assertEqual(canon_vals, ["", "", "custom canon"])
+
+        # Direct call handles NULL canonical/expiry and empty row sets cleanly.
+        null_xlsx = app._xlsx_bytes([{
+            "name": "  Organic Milk ", "canonical": None, "qty": 1, "unit": "L",
+            "location": "Fridge", "expiry": None, "added": "2026-12-01",
+            "removed": "2026-12-10", "reason": "used_up", "wasted": 0,
+        }])
+        with zipfile.ZipFile(io.BytesIO(null_xlsx), "r") as z:
+            s_root = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+            c_map = {c.attrib["r"]: c for c in s_root.findall(f".//{{{ns_main}}}c")}
+            self.assertEqual(c_map["B2"].find(f"{{{ns_main}}}is/{{{ns_main}}}t").text, "organic milk")
+            self.assertNotIn("F2", c_map)
+
+        empty_xlsx = app._xlsx_bytes([])
+        with zipfile.ZipFile(io.BytesIO(empty_xlsx), "r") as z:
+            s_root = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+            self.assertEqual(s_root.find(f"{{{ns_main}}}autoFilter").attrib.get("ref"), "A1:J1")
+
+    def test_bought_concurrent_requests_create_single_item(self):
+        with app.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO shopping(name,qty,unit,added) VALUES(?,?,?,?)",
+                ("Butter", 1, "pack", app._today().isoformat()))
+            shopping_id = cur.lastrowid
+            conn.commit()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(
+                lambda _: self.request("POST", f"/api/shopping/{shopping_id}/bought", {})[0],
+                range(2)))
+        self.assertEqual(sorted(statuses), [201, 404])
+        with app.db() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM items WHERE name='Butter'").fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_icon_endpoint_reports_failure_even_with_existing_photo_and_rate_limits(self):
+        with app.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO items(name,qty,unit,location,expiry,added,kind,photo) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("Milk", 1, "L", "Fridge", "", app._today().isoformat(), "raw", 12345))
+            item_id = cur.lastrowid
+            conn.commit()
+        # No Gemini key -> _icon_work returns False -> 502 even though photo was already non-zero.
+        status, _, _ = self.request("POST", f"/api/items/{item_id}/icon", {})
+        self.assertEqual(status, 502)
+
+        # Fill scan rate limit bucket for loopback -> 429.
+        app._scan_attempts["127.0.0.1"] = [time.time()] * 30
+        status429, _, _ = self.request("POST", f"/api/items/{item_id}/icon", {})
+        self.assertEqual(status429, 429)
+
+    def test_last_backup_falls_back_to_backup_dir(self):
+        backup_dir = Path(app.BACKUP_DIR)
+        backup_dir.mkdir(exist_ok=True)
+        (backup_dir / "fridge-2026-12-25.db").write_bytes(b"")
+        (backup_dir / "fridge-2026-12-28.db").write_bytes(b"")
+        status, _, body = self.request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body).get("last_backup"), "2026-12-28")
+        status, _, body = self.request("GET", "/api/bootstrap")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["settings"].get("last_backup"), "2026-12-28")
 
 
 if __name__ == "__main__":
