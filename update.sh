@@ -81,7 +81,9 @@ cleanup_or_rollback() {
 trap cleanup_or_rollback EXIT
 
 echo "Downloading update over HTTPS..."
-curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 "$URL" -o "$TMP"
+# cache-bust: raw.githubusercontent CDN caches branch URLs for minutes
+case "$URL" in *\?*) FETCH_URL="$URL&cb=$(date +%s)";; *) FETCH_URL="$URL?cb=$(date +%s)";; esac
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 "$FETCH_URL" -o "$TMP"
 python3 -m py_compile "$TMP"
 
 # Preserve the previous version, then atomically replace app.py from the same filesystem.
