@@ -15,7 +15,9 @@ on the LAN can use the app -- set one before enabling remote access.
 """
 import base64
 import gzip
+import shutil
 import struct
+import subprocess
 import threading
 import urllib.request
 import zlib
@@ -258,6 +260,10 @@ PAGE = """<!doctype html>
   .preset{flex:0 0 auto;font-size:15px;padding:8px 12px;border-radius:999px;background:#fff7e6;color:#8a5a00;border:1px solid #f2d492;font-weight:600}
   .preset .x{color:#c92a2a;margin-left:6px}
   .need{background:#fff7e6;color:#8a5a00}
+  .expand-head{width:100%;display:flex;justify-content:space-between;align-items:center;
+    background:none;border:none;font-size:17px;font-weight:600;padding:4px 2px;cursor:pointer;color:inherit}
+  .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:#64748b}
+  .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
 </style></head><body>
 <div id="dimmer"></div>
 <header><h1>🧊 Fridge Tracker</h1></header>
@@ -316,13 +322,19 @@ PAGE = """<!doctype html>
     </div>
   </div>
   <div class="card">
-    <div class="row">
-      <button class="ghost" onclick="toggleReceipt()">🧾 Import receipt</button>
-    </div>
+    <button class="expand-head" id="receipt-head" aria-expanded="false"
+      aria-controls="receipt-box" onclick="toggleReceipt()">
+      <span>🧾 Import receipt</span><span class="chevron">▶</span>
+    </button>
     <div id="receipt-box" style="display:none;margin-top:10px">
-      <p style="color:#64748b;font-size:14px;margin:0 0 8px">
-        Photograph the receipt, use iPhone Live Text to copy it, paste here.
-        Review every line before adding — expiry is a suggestion.</p>
+      <div class="row">
+        <button onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt photo</button>
+        <input type="file" id="receipt-photo" accept="image/*" capture="environment"
+          style="display:none" onchange="scanReceipt(this)">
+      </div>
+      <p id="receipt-status" style="color:#64748b;font-size:14px;margin:8px 0">
+        Point the camera at the receipt — the Pi reads it. Or paste text below.
+        Review every line before adding; expiry is a suggestion.</p>
       <textarea id="receipt-text" rows="6" style="width:100%;box-sizing:border-box;font-size:15px;padding:10px;border-radius:10px;border:1px solid #cbd5e1"
         placeholder="Paste receipt text here…"></textarea>
       <div class="row" style="margin-top:8px">
@@ -712,7 +724,34 @@ function autoParseName(){
 let receiptItems=[];
 function toggleReceipt(){
   const b=document.getElementById('receipt-box');
-  b.style.display=b.style.display==='none'?'':'none';
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  document.getElementById('receipt-head').setAttribute('aria-expanded',open);
+}
+async function scanReceipt(input){
+  const file=input.files[0]; if(!file) return;
+  const st=document.getElementById('receipt-status');
+  st.textContent='Reading receipt… (a few seconds on the Pi)';
+  try{
+    const img=await createImageBitmap(file);
+    const scale=Math.min(1,2000/Math.max(img.width,img.height));
+    const c=document.createElement('canvas');
+    c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    const dataUrl=c.toDataURL('image/jpeg',0.88);
+    const r=await fetch('/api/receipt/photo',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({image:dataUrl.split(',')[1]})});
+    const d=await r.json();
+    if(!r.ok){st.textContent=d.error||'Scan failed.';return;}
+    document.getElementById('receipt-text').value=d.text||'';
+    receiptItems=d.items||[];
+    renderReceiptReview();
+    st.textContent=receiptItems.length
+      ? 'Found '+receiptItems.length+' item(s). Check names, quantities, then add.'
+      : 'No items recognized. Try again closer/flatter, or fix the text below and Parse.';
+  }catch(e){st.textContent='Scan failed: '+e.message;}
+  input.value='';
 }
 async function parseReceipt(){
   const text=document.getElementById('receipt-text').value;
@@ -1141,6 +1180,19 @@ class Handler(BaseHTTPRequestHandler):
             return parsed
         return {}
 
+    def _body_big(self, cap=6_000_000):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if n < 0 or n > cap:
+            return None
+        try:
+            parsed = json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/manifest.webmanifest":
@@ -1248,6 +1300,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._do_login()
         if not self._authed():
             return self._json({"error": "login required"}, 401)
+        if path == "/api/receipt/photo":
+            if not shutil.which("tesseract"):
+                return self._json(
+                    {"error": "OCR not installed on the Pi: sudo apt install -y tesseract-ocr"}, 501)
+            d = self._body_big()
+            if d is None:
+                return self._json({"error": "image too large"}, 413)
+            try:
+                img = base64.b64decode(str(d.get("image") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "invalid image"}, 400)
+            if not (img.startswith(b"\xff\xd8") or img.startswith(b"\x89PNG")):
+                return self._json({"error": "JPEG or PNG only"}, 400)
+            try:
+                proc = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "--psm", "6"],
+                    input=img, capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return self._json({"error": "OCR timed out, try a clearer photo"}, 504)
+            text = proc.stdout.decode("utf-8", "replace")
+            found = parse_receipt(text)
+            with db() as conn:
+                learned = {r["original"].lower(): r["display"] for r in
+                           conn.execute("SELECT * FROM learned_names")}
+            for it in found:
+                it["original"] = it["name"]
+                if it["name"].lower() in learned:
+                    it["name"] = learned[it["name"].lower()]
+            return self._json({"items": found, "text": text})
         if path == "/api/receipt/parse":
             d = self._body()
             if d is None:

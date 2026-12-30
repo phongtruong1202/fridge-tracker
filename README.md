@@ -117,3 +117,7 @@ v3.1 unit dropdown (common units; quick-add/edit still auto-fill, unknown
 units added dynamically) and description auto-parse on name blur:
 "2 lb ground beef", "two pounds of ground beef" (dictation), "eggs 12 pcs",
 "3x tofu", "milk 1 gallon expires in 5 days" fill name/qty/unit/expiry.
+
+v3.2 receipt photo scan: camera capture in-app, Pi OCR via tesseract
+(sudo apt install -y tesseract-ocr), parsed review; paste-text remains
+as fallback. Expandable sections get a rotating chevron + aria-expanded.
