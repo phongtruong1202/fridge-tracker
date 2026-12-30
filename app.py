@@ -29,7 +29,8 @@ import re
 import os
 import time
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -100,7 +101,10 @@ def _parse_item(d):
         datetime.strptime(expiry, "%Y-%m-%d")
     except ValueError:
         expiry = ""
-    return (name[:100], qty, unit, location, expiry, date.today().isoformat())
+    kind = "cooked" if str(d.get("kind") or "").lower() == "cooked" else "raw"
+    if kind == "cooked" and not expiry:
+        expiry = (_today() + timedelta(days=3)).isoformat()
+    return (name[:100], qty, unit, location, expiry, _today().isoformat(), kind)
 
 
 def _token(exp):
@@ -136,6 +140,15 @@ def db():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
     if "photo" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN photo INTEGER NOT NULL DEFAULT 0")
+    if "kind" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN kind TEXT NOT NULL DEFAULT 'raw'")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS staples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            min_qty REAL NOT NULL DEFAULT 1,
+            unit TEXT NOT NULL DEFAULT ''
+        )""")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS presets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,12 +298,25 @@ PAGE = """<!doctype html>
     background:none;border:none;font-size:17px;font-weight:600;padding:4px 2px;cursor:pointer;color:inherit}
   .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:#64748b}
   .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
+  .item.cooked{background:rgba(249,115,22,.14);border-left:5px solid #f97316;
+    border-radius:8px;padding-left:6px}
+  .cooked-badge{background:#f97316;color:#fff;font-size:11px;border-radius:8px;
+    padding:1px 7px;margin-left:6px;vertical-align:2px}
+  #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:50;
+    background:#1e293b;color:#fff;border-radius:14px;padding:12px 16px;display:none;
+    gap:14px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:92vw}
+  #toast button{background:#38bdf8;border:none;color:#082f49;font-weight:700;
+    border-radius:10px;padding:7px 14px;cursor:pointer}
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
 </style></head><body>
 <div id="dimmer"></div>
-<header><h1>🧊 Fridge Tracker</h1></header>
+<header style="display:flex;justify-content:space-between;align-items:center">
+<h1>🧊 Fridge Tracker</h1>
+<button onclick="refreshPage(this)" aria-label="Refresh" title="Refresh"
+  style="background:rgba(255,255,255,.2);border:none;color:#fff;font-size:20px;
+  width:40px;height:40px;border-radius:12px;cursor:pointer">⟳</button></header>
 <main>
   <div class="tabs">
     <button id="tab-inv" class="on" onclick="show('inv')">Inventory</button>
@@ -342,6 +368,10 @@ PAGE = """<!doctype html>
     </div>
     <div class="row" style="margin-top:8px">
       <select id="location"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option></select>
+      <select id="kind" aria-label="Raw or cooked">
+        <option value="raw">🥬 Raw</option>
+        <option value="cooked">🍲 Cooked leftover</option>
+      </select>
       <input id="expiry" type="date" aria-label="Expiry date">
       <button id="addbtn" onclick="add()">Add</button>
     </div>
@@ -359,6 +389,9 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button>
       <input type="file" id="item-scan-file" accept="image/*"
         style="display:none" onchange="scanItem(this)">
+      <button type="button" class="chip" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button>
+      <input type="file" id="barcode-photo" accept="image/*" capture="environment"
+        style="display:none" onchange="scanBarcode(this)">
       <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button>
       <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
       <span id="photo-state" style="font-size:13px;color:#64748b"></span>
@@ -399,6 +432,36 @@ PAGE = """<!doctype html>
   </div>
   <div id="sub-items">
   <input id="search" placeholder="Search items…" oninput="render()">
+  <div class="row" style="margin:8px 0">
+    <select id="filter-loc" onchange="render()" aria-label="Filter by location">
+      <option value="">All locations</option><option>Fridge</option>
+      <option>Freezer</option><option>Door</option><option>Pantry</option>
+      <option value="cooked">🍲 Leftovers only</option>
+    </select>
+    <select id="sort-by" onchange="render()" aria-label="Sort items">
+      <option value="expiry">Sort: expiry</option>
+      <option value="name">Sort: name</option>
+      <option value="recent">Sort: recently added</option>
+    </select>
+  </div>
+  <div class="card">
+    <button class="expand-head" id="cook-head" aria-expanded="false"
+      aria-controls="cook-box" onclick="toggleCook()">
+      <span>🍳 Cook from what we have</span><span class="chevron">▶</span>
+    </button>
+    <div id="cook-box" style="display:none;margin-top:10px">
+      <div class="row">
+        <select id="cuisine" aria-label="Cuisine">
+          <option value="any">Any cuisine</option><option>Vietnamese</option>
+          <option>Chinese</option><option>Japanese</option><option>Korean</option>
+          <option>Thai</option><option>American</option><option>Italian</option>
+          <option>Mexican</option>
+        </select>
+        <button onclick="cookIdeas(this)">Suggest dishes</button>
+      </div>
+      <div id="cook-result" style="margin-top:10px"></div>
+    </div>
+  </div>
   <div class="card" id="list"></div>
   </div>
   </div>
@@ -449,6 +512,28 @@ PAGE = """<!doctype html>
         </div>
       </div>
       <div class="setting">
+        <h3>Time zone</h3>
+        <p style="color:#64748b;font-size:14px;margin:0 0 8px">Used for expiry dates and the 8 a.m. reminder. Server time now: <span id="server-time">…</span></p>
+        <select id="timezone" onchange="saveSetting('timezone',this.value);setTimeout(load,300)">
+          <option value="America/Los_Angeles">Los Angeles (Pacific)</option>
+          <option value="America/Denver">Denver (Mountain)</option>
+          <option value="America/Chicago">Chicago (Central)</option>
+          <option value="America/New_York">New York (Eastern)</option>
+          <option value="Asia/Ho_Chi_Minh">Ho Chi Minh City</option>
+          <option value="UTC">UTC</option>
+        </select>
+      </div>
+      <div class="setting">
+        <h3>⭐ Staples (auto shopping list)</h3>
+        <p style="color:#64748b;font-size:14px;margin:0 0 8px">When a staple drops to its minimum, it is added to the shopping list automatically.</p>
+        <div class="row">
+          <input id="staple-name" class="wide" placeholder="e.g. Eggs" autocomplete="off">
+          <input id="staple-min" type="number" min="0" step="any" value="2" aria-label="Minimum quantity" style="max-width:80px">
+          <button onclick="addStaple()">Add</button>
+        </div>
+        <div id="staple-list" style="margin-top:8px"></div>
+      </div>
+      <div class="setting">
         <button class="expand-head" id="hist-head" aria-expanded="false"
           aria-controls="hist-box" onclick="toggleHist()" style="font-size:16px">
           <span>📊 Consumption history</span><span class="chevron">▶</span>
@@ -459,6 +544,7 @@ PAGE = """<!doctype html>
         </div>
       </div>
       <div class="setting">
+        <p style="color:#64748b;font-size:12px">Barcode data: Open Food Facts (ODbL).</p>
         <h3>Change password</h3>
         <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
         <div class="row">
@@ -470,8 +556,9 @@ PAGE = """<!doctype html>
     </div>
   </div>
 </main>
+<div id="toast"><span id="toast-text"></span><button onclick="doUndo()">Undo</button></div>
 <script>
-let items=[], presets=[], shopping=[], editingId=null;
+let items=[], presets=[], shopping=[], staples=[], editingId=null;
 function showSub(k){
   for(const x of ['items','add']){
     document.getElementById('sub-'+x).style.display=k===x?'':'none';
@@ -505,6 +592,8 @@ async function loadSettings(){
   const st=await r.json();
   if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
+  if(st.timezone)document.getElementById('timezone').value=st.timezone;
+  if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.body.style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
 }
 async function uploadBg(input){
@@ -589,11 +678,15 @@ function renderShop(){
   document.getElementById('itemcount').textContent=items.length;
   const el=document.getElementById('shoplist');
   if(!shopping.length){el.innerHTML='<div class="empty">Shopping list is empty.</div>';return;}
-  el.innerHTML=shopping.map(i=>`
+  const order=['Produce','Meat','Seafood','Dairy & Eggs','Frozen','Bakery','Pantry','Other'];
+  el.innerHTML=order.filter(sec=>shopping.some(i=>(i.section||'Other')===sec)).map(sec=>
+    `<div style="font-weight:700;color:#64748b;margin:12px 0 4px">${sec}</div>`+
+    shopping.filter(i=>(i.section||'Other')===sec).map(i=>`
     <div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
     <div class="meta">need ${i.qty}${i.unit?' '+esc(i.unit):''}</div></div>
     <div class="actions"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button>
-    <button class="danger" onclick="delShop(${i.id})">✕</button></div></div>`).join('');
+    <button class="danger" onclick="delShop(${i.id})">✕</button></div></div>`).join('')
+  ).join('');
 }
 async function addShop(){
   const name=document.getElementById('shop-name').value.trim(); if(!name) return;
@@ -623,18 +716,25 @@ function setExpiry(days){
   const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'), day=String(d.getDate()).padStart(2,'0');
   el.value=`${y}-${m}-${day}`;
 }
+async function refreshPage(btn){
+  btn.style.transition='transform .6s'; btn.style.transform='rotate(360deg)';
+  await load();
+  setTimeout(()=>{btn.style.transition='none';btn.style.transform='';},650);
+}
 async function load(){ const r=await fetch('/api/items'); if(r.status===401){location.reload();return;} items=await r.json(); render(); }
 async function loadAll(){
   const r=await fetch('/api/bootstrap');
   if(r.status===401){location.reload();return;}
   const d=await r.json();
-  items=d.items; presets=d.presets; shopping=d.shopping;
+  items=d.items; presets=d.presets; shopping=d.shopping; staples=d.staples||[]; renderStaples();
   render(); renderPresets(); renderShop(); applySettings(d.settings);
 }
 function applySettings(st){
   renderSwatches();
   if(st.accent) document.documentElement.style.setProperty('--accent',st.accent);
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
+  if(st.timezone)document.getElementById('timezone').value=st.timezone;
+  if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.body.style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
 }
 function daysLeft(d){ if(!d) return null;
@@ -684,6 +784,30 @@ async function scanItem(input){
   }catch(e){st.textContent='scan failed: '+e.message;}
   input.value='';
 }
+async function scanBarcode(input){
+  const file=input.files[0]; if(!file) return;
+  const st=document.getElementById('photo-state');
+  st.textContent='reading barcode…';
+  try{
+    const img=await createImageBitmap(file);
+    const scale=Math.min(1,1600/Math.max(img.width,img.height));
+    const c=document.createElement('canvas');
+    c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    const r=await fetch('/api/barcode',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
+    const d=await r.json();
+    if(!r.ok){st.textContent=d.error||'barcode failed';return;}
+    document.getElementById('name').value=d.name;
+    if(d.qty) document.getElementById('qty').value=d.qty;
+    if(d.unit) setUnit(d.unit);
+    st.textContent='found via Open Food Facts'+
+      (d.allergens&&d.allergens.length?' · allergens: '+d.allergens.join(', '):'')+
+      ' — check, then tap Add ✓';
+  }catch(e){st.textContent='barcode failed: '+e.message;}
+  input.value='';
+}
 async function pickPhoto(input){
   const file=input.files[0]; if(!file) return;
   const img=await createImageBitmap(file);
@@ -697,13 +821,20 @@ async function pickPhoto(input){
 }
 function render(){
   const q=document.getElementById('search').value.toLowerCase();
-  const shown=items.filter(i=>i.name.toLowerCase().includes(q));
+  const fl=document.getElementById('filter-loc').value;
+  const sb=document.getElementById('sort-by').value;
+  let shown=items.filter(i=>i.name.toLowerCase().includes(q));
+  if(fl==='cooked') shown=shown.filter(i=>i.kind==='cooked');
+  else if(fl) shown=shown.filter(i=>i.location===fl);
+  if(sb==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
+  else if(sb==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
+  else shown=[...shown].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999'));
   const el=document.getElementById('list');
   if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Tap ＋ Add to add your first item.</div>'; return; }
   el.innerHTML=shown.map(i=>`
-    <div class="item">
+    <div class="item${i.kind==='cooked'?' cooked':''}">
       ${itemIcon(i)}
-      <div class="grow"><div class="name">${esc(i.name)}</div>
+      <div class="grow"><div class="name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
       <div class="meta">${esc(i.location)}${expiryHtml(i.expiry)}</div></div>
       <div class="qtyctl">
         <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
@@ -726,6 +857,7 @@ function edit(id){
   setUnit(i.unit);
   document.getElementById('location').value=['Fridge','Freezer','Door','Pantry'].includes(i.location)?i.location:'Fridge';
   document.getElementById('expiry').value=i.expiry||'';
+  document.getElementById('kind').value=i.kind||'raw';
   document.getElementById('addbtn').textContent='Save changes';
   document.getElementById('canceledit').style.display='';
   window.scrollTo({top:0,behavior:'smooth'});
@@ -737,6 +869,7 @@ function cancelEdit(){
   document.getElementById('qty').value='1';
   setUnit('');
   document.getElementById('expiry').value='';
+  document.getElementById('kind').value='raw';
   document.getElementById('addbtn').textContent='Add';
   document.getElementById('canceledit').style.display='none';
 }
@@ -747,7 +880,24 @@ async function add(){
       qty:parseFloat(document.getElementById('qty').value)||1,
       unit:document.getElementById('unit').value.trim(),
       location:document.getElementById('location').value,
+      kind:document.getElementById('kind').value,
       expiry:document.getElementById('expiry').value};
+  if(!editingId){
+    const dup=items.find(i=>i.name.toLowerCase()===name.toLowerCase()
+      &&(i.unit||'')===payload.unit&&i.location===payload.location
+      &&(i.kind||'raw')===payload.kind);
+    if(dup&&confirm(name+' already exists ('+dup.qty+(dup.unit?' '+dup.unit:'')+
+        '). Merge into it instead of a second row?')){
+      await fetch('/api/items/'+dup.id,{method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({name:dup.name,qty:dup.qty+payload.qty,unit:dup.unit,
+          location:dup.location,kind:dup.kind||'raw',
+          expiry:[dup.expiry,payload.expiry].filter(Boolean).sort()[0]||''})});
+      document.getElementById('name').value='';
+      document.getElementById('qty').value='1';
+      load(); return;
+    }
+  }
   let itemId=editingId;
   if(editingId){
     await fetch('/api/items/'+editingId,{method:'PATCH',headers:{'Content-Type':'application/json'},
@@ -778,7 +928,8 @@ async function bump(id,delta){
   if(i&&delta<0&&i.qty+delta<=0){
     if(confirm(i.name+' is down to 0. Delete it from the list?')){
       await fetch('/api/items/'+id+'?reason=zero',{method:'DELETE'});
-      load();
+      await load();
+      showUndo(i);
     }
     return;
   }
@@ -786,9 +937,28 @@ async function bump(id,delta){
     body:JSON.stringify({delta})});
   load();
 }
-async function used(id){
-  await fetch('/api/items/'+id,{method:'DELETE'});
+let undoItem=null, undoTimer=null;
+function showUndo(item){
+  undoItem=item;
+  document.getElementById('toast-text').textContent=item.name+' removed.';
+  const t=document.getElementById('toast'); t.style.display='flex';
+  clearTimeout(undoTimer);
+  undoTimer=setTimeout(()=>{t.style.display='none';undoItem=null;},7000);
+}
+async function doUndo(){
+  if(!undoItem) return;
+  const i=undoItem; undoItem=null;
+  document.getElementById('toast').style.display='none';
+  await fetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:i.name,qty:i.qty,unit:i.unit,location:i.location,
+      expiry:i.expiry,kind:i.kind||'raw'})});
   load();
+}
+async function used(id){
+  const i=items.find(x=>x.id===id);
+  await fetch('/api/items/'+id,{method:'DELETE'});
+  await load();
+  if(i) showUndo(i);
 }
 document.getElementById('name').addEventListener('keydown',e=>{if(e.key==='Enter')add();});
 async function enablePush(){
@@ -868,6 +1038,47 @@ function autoParseName(){
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
 }
 let receiptItems=[];
+function toggleCook(){
+  const b=document.getElementById('cook-box');
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  document.getElementById('cook-head').setAttribute('aria-expanded',open);
+}
+async function cookIdeas(btn){
+  const el=document.getElementById('cook-result');
+  el.innerHTML='<p style="color:#64748b">Thinking…</p>'; btn.disabled=true;
+  try{
+    const r=await fetch('/api/cook',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cuisine:document.getElementById('cuisine').value})});
+    const d=await r.json();
+    if(!r.ok){el.innerHTML='<p>'+esc(d.error||'Failed.')+'</p>';return;}
+    el.innerHTML=d.recipes.map(x=>`<div class="item"><div class="grow">
+      <div class="name" style="font-size:16px">${esc(x.title)}</div>
+      <div class="meta">Uses: ${x.uses.map(esc).join(', ')||'—'}${
+        x.missing.length?' · Missing: '+x.missing.map(esc).join(', '):''}</div>
+      <div style="font-size:14px;margin-top:4px">${esc(x.steps)}</div></div></div>`).join('');
+  }catch(e){el.innerHTML='<p>Failed: '+esc(e.message)+'</p>';}
+  btn.disabled=false;
+}
+function renderStaples(){
+  const el=document.getElementById('staple-list'); if(!el) return;
+  el.innerHTML=staples.length?staples.map(st=>`<div class="item">
+    <div class="grow"><div class="name" style="font-size:15px">⭐ ${esc(st.name)}</div>
+    <div class="meta">auto-add at ≤ ${st.min_qty}${st.unit?' '+esc(st.unit):''}</div></div>
+    <button class="danger" onclick="delStaple(${st.id})">✕</button></div>`).join('')
+    :'<div class="empty">No staples yet.</div>';
+}
+async function addStaple(){
+  const name=document.getElementById('staple-name').value.trim(); if(!name) return;
+  await fetch('/api/staples',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name,min_qty:parseFloat(document.getElementById('staple-min').value)||0})});
+  document.getElementById('staple-name').value='';
+  load();
+}
+async function delStaple(id){
+  await fetch('/api/staples/'+id,{method:'DELETE'}); load();
+}
 async function toggleHist(){
   const b=document.getElementById('hist-box');
   const open=b.style.display==='none';
@@ -1103,11 +1314,12 @@ def _send_push(sub, payload):
 
 def _notify_expiring(force=False):
     """Push a summary of items expiring within 2 days. Returns count sent."""
-    today = date.today()
+    today = _today()
     with db() as conn:
         rows = conn.execute(
             "SELECT name, qty, unit, expiry FROM items WHERE expiry != '' "
-            "AND expiry <= date('now', '+2 days') ORDER BY expiry").fetchall()
+            "AND expiry <= ? ORDER BY expiry",
+            ((_today() + timedelta(days=2)).isoformat(),)).fetchall()
         subs = [dict(r) for r in conn.execute("SELECT * FROM push_subs")]
         last = conn.execute(
             "SELECT value FROM settings WHERE key='last_notify_date'").fetchone()
@@ -1360,6 +1572,33 @@ def parse_item_label(text):
 
 
 
+TIMEZONES = ("America/Los_Angeles", "America/Denver", "America/Chicago",
+             "America/New_York", "Asia/Ho_Chi_Minh", "UTC")
+
+
+def _tz_name():
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='timezone'").fetchone()
+        if row and row[0] in TIMEZONES:
+            return row[0]
+    except Exception:
+        pass
+    return "America/Los_Angeles"
+
+
+def _now():
+    try:
+        return datetime.now(ZoneInfo(_tz_name()))
+    except Exception:
+        return datetime.now()
+
+
+def _today():
+    return _now().date()
+
+
 LOCATIONS = ("Fridge", "Freezer", "Pantry", "Door")
 GEMINI_KEY_FILE = os.path.join(HERE, "gemini_key.txt")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -1451,10 +1690,69 @@ def _ai_receipt_candidates(img):
         cands.append({
             "name": str(it["name"]).strip()[:100], "qty": qty,
             "unit": str(it.get("unit") or "")[:20], "location": loc,
-            "expiry": (date.today() + timedelta(days=days)).isoformat() if days else "",
+            "expiry": (_today() + timedelta(days=days)).isoformat() if days else "",
             "price": price if math.isfinite(price) else 0.0,
         })
     return cands or None
+
+
+
+SECTION_KEYWORDS = [
+    ("Produce", "spinach lettuce tomato potato onion garlic carrot avocado banana apple orange lemon mushroom coconut cucumber pepper herb cilantro"),
+    ("Meat", "chicken beef pork bacon sausage ham turkey lamb ground"),
+    ("Seafood", "fish salmon shrimp crab squid tuna"),
+    ("Dairy & Eggs", "milk cheese yogurt butter egg eggs cream tofu"),
+    ("Frozen", "frozen dumpling ice"),
+    ("Bakery", "bread loaf bun cake"),
+    ("Pantry", "rice noodle pasta flour sugar salt sauce oil can jar cereal coffee tea"),
+]
+
+
+def _section(name):
+    low = " " + name.lower() + " "
+    for section, words in SECTION_KEYWORDS:
+        if any(w in low for w in words.split()):
+            return section
+    return "Other"
+
+
+def _check_staples():
+    """Auto-add staples at/below minimum to shopping list."""
+    with db() as conn:
+        for st in conn.execute("SELECT * FROM staples").fetchall():
+            total = conn.execute(
+                "SELECT COALESCE(SUM(qty),0) FROM items WHERE name = ? COLLATE NOCASE",
+                (st["name"],)).fetchone()[0]
+            if total <= st["min_qty"]:
+                exists = conn.execute(
+                    "SELECT 1 FROM shopping WHERE name = ? COLLATE NOCASE",
+                    (st["name"],)).fetchone()
+                if not exists:
+                    conn.execute(
+                        "INSERT INTO shopping (name, qty, unit, added) VALUES (?,?,?,?)",
+                        (st["name"], 1, st["unit"], _today().isoformat()))
+        conn.commit()
+
+
+def _gemini_text(prompt):
+    key = _gemini_key()
+    if not key:
+        return None
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7},
+    }).encode()
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent", data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read(1_000_000))
+        out = json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+        return out if isinstance(out, dict) else None
+    except Exception:
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1595,12 +1893,19 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM presets ORDER BY name COLLATE NOCASE")]
                 shopping = [dict(r) for r in conn.execute(
                     "SELECT * FROM shopping ORDER BY name COLLATE NOCASE")]
+                for sh in shopping:
+                    sh["section"] = _section(sh["name"])
                 settings = {r["key"]: r["value"] for r in conn.execute(
                     "SELECT key, value FROM settings")}
             bg = _bg_path()
             settings["has_background"] = bg is not None
             settings["bg_version"] = int(os.path.getmtime(bg)) if bg else 0
-            self._json({"items": items, "presets": presets,
+            with db() as conn:
+                staples = [dict(r) for r in conn.execute(
+                    "SELECT * FROM staples ORDER BY name COLLATE NOCASE")]
+            settings.setdefault("timezone", "America/Los_Angeles")
+            settings["server_time"] = _now().strftime("%a %b %d, %I:%M %p %Z")
+            self._json({"items": items, "presets": presets, "staples": staples,
                         "shopping": shopping, "settings": settings})
         elif path == "/api/settings":
             with db() as conn:
@@ -1746,6 +2051,112 @@ class Handler(BaseHTTPRequestHandler):
             except subprocess.TimeoutExpired:
                 return self._json({"error": "OCR timed out"}, 504)
             return self._json(parse_item_label(proc.stdout.decode("utf-8", "replace")))
+        if path == "/api/barcode":
+            d = self._body_big()
+            if d is None:
+                return self._json({"error": "image too large"}, 413)
+            code = re.sub(r"\D", "", str(d.get("code") or ""))
+            if not code:
+                try:
+                    img = base64.b64decode(str(d.get("image") or ""), validate=True)
+                except Exception:
+                    return self._json({"error": "invalid image"}, 400)
+                if not (img.startswith(b"\xff\xd8") or img.startswith(b"\x89PNG")):
+                    return self._json({"error": "JPEG or PNG only"}, 400)
+                if not shutil.which("zbarimg"):
+                    return self._json({"error": "Barcode decoder not installed on the Pi: "
+                                       "sudo apt install -y zbar-tools"}, 501)
+                try:
+                    proc = subprocess.run(["zbarimg", "--raw", "-q", "-"],
+                                          input=img, capture_output=True, timeout=30)
+                except subprocess.TimeoutExpired:
+                    return self._json({"error": "barcode decode timed out"}, 504)
+                found = re.findall(r"\d{8,14}", proc.stdout.decode("utf-8", "replace"))
+                if not found:
+                    return self._json({"error": "No barcode found. Fill the frame "
+                                       "with the barcode, flat and well lit."}, 404)
+                code = found[0]
+            if not (8 <= len(code) <= 14):
+                return self._json({"error": "Barcode must be 8-14 digits."}, 400)
+            req = urllib.request.Request(
+                "https://world.openfoodfacts.org/api/v2/product/" + code +
+                ".json?fields=product_name,brands,quantity,nutriments,allergens_tags",
+                headers={"User-Agent": "FridgeTracker/1.0 (home use)"})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read(500_000))
+            except Exception:
+                return self._json({"error": "Open Food Facts unreachable.", "code": code}, 502)
+            prod = data.get("product") or {}
+            name = str(prod.get("product_name") or "").strip()
+            if data.get("status") != 1 or not name:
+                return self._json({"error": "Barcode " + code + " not in Open Food Facts. "
+                                   "Use Scan item instead.", "code": code}, 404)
+            brand = str(prod.get("brands") or "").split(",")[0].strip()
+            if brand and brand.lower() not in name.lower():
+                name = brand + " " + name
+            qty, unit = None, ""
+            m = re.search(r"(\d+(?:\.\d+)?)\s*(kg|g|ml|l|oz|lb)\b",
+                          str(prod.get("quantity") or ""), re.I)
+            if m:
+                qty = float(m.group(1))
+                unit = {"l": "L"}.get(m.group(2).lower(), m.group(2).lower())
+            allergens = [a.split(":")[-1] for a in (prod.get("allergens_tags") or [])][:8]
+            return self._json({"name": name[:100], "qty": qty, "unit": unit,
+                               "code": code, "allergens": allergens,
+                               "source": "openfoodfacts"})
+        if path == "/api/cook":
+            d = self._body()
+            cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT name, qty, unit, expiry, kind FROM items "
+                    "ORDER BY (expiry=''), expiry").fetchall()
+            if not rows:
+                return self._json({"error": "Inventory is empty."}, 400)
+            inv = "; ".join(
+                f"{r['name']} {r['qty']}{r['unit']}"
+                + (f" (expires {r['expiry']})" if r["expiry"] else "")
+                + (" [cooked leftover]" if r["kind"] == "cooked" else "")
+                for r in rows[:80])
+            prompt = (
+                f"Home fridge inventory: {inv}. Today is {_today().isoformat()}. "
+                f"Suggest 3 {cuisine} home-cooking dishes that use up the "
+                "soonest-expiring items first, mostly from this inventory. "
+                'Reply JSON only: {"recipes":[{"title":"","uses":["item"],'
+                '"missing":["item"],"steps":"2-3 short sentences"}]}')
+            out = _gemini_text(prompt)
+            if not out or not isinstance(out.get("recipes"), list):
+                return self._json(
+                    {"error": "AI unavailable (no Gemini key or offline)."}, 501)
+            recipes = []
+            for r in out["recipes"][:5]:
+                if isinstance(r, dict) and str(r.get("title") or "").strip():
+                    recipes.append({
+                        "title": str(r["title"])[:120],
+                        "uses": [str(x)[:60] for x in (r.get("uses") or [])[:10]],
+                        "missing": [str(x)[:60] for x in (r.get("missing") or [])[:10]],
+                        "steps": str(r.get("steps") or "")[:600]})
+            return self._json({"recipes": recipes})
+        if path == "/api/staples":
+            d = self._body()
+            name = str(d.get("name") or "").strip()[:100]
+            if not name:
+                return self._json({"error": "name required"}, 400)
+            try:
+                min_qty = float(d.get("min_qty") or 1)
+            except (TypeError, ValueError):
+                min_qty = 1.0
+            if not math.isfinite(min_qty) or min_qty < 0 or min_qty > 100000:
+                min_qty = 1.0
+            with db() as conn:
+                conn.execute(
+                    "INSERT INTO staples (name, min_qty, unit) VALUES (?,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET min_qty=excluded.min_qty, unit=excluded.unit",
+                    (name, min_qty, str(d.get("unit") or "")[:20]))
+                conn.commit()
+            _check_staples()
+            return self._json({"ok": True})
         if path == "/api/receipt/photo":
             d = self._body_big()
             if d is None:
@@ -1815,7 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 for row, entry in rows:
                     cur = conn.execute(
-                        "INSERT INTO items (name, qty, unit, location, expiry, added) VALUES (?,?,?,?,?,?)",
+                        "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                         row)
                     ids.append(cur.lastrowid)
                     original = str(entry.get("original") or "").strip()
@@ -1840,7 +2251,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.execute(
                     "INSERT INTO push_subs (endpoint, p256dh, auth, created) VALUES (?,?,?,?) "
                     "ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth",
-                    (endpoint[:1000], p256dh[:200], auth[:100], date.today().isoformat()))
+                    (endpoint[:1000], p256dh[:200], auth[:100], _today().isoformat()))
                 conn.commit()
             return self._json({"ok": True}, 201)
         if path == "/api/notify/test":
@@ -1859,6 +2270,8 @@ class Handler(BaseHTTPRequestHandler):
                     int(d["accent"][1:], 16); allowed["accent"] = d["accent"]
                 except ValueError:
                     pass
+            if d.get("timezone") in TIMEZONES:
+                allowed["timezone"] = d["timezone"]
             if "dim" in d:
                 try:
                     allowed["dim"] = str(max(0, min(90, int(float(d["dim"])))))
@@ -1944,7 +2357,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 cur = conn.execute(
                     "INSERT INTO shopping (name, qty, unit, added) VALUES (?,?,?,?)",
-                    (row[0], row[1], row[2], date.today().isoformat()))
+                    (row[0], row[1], row[2], _today().isoformat()))
                 conn.commit()
             return self._json({"id": cur.lastrowid}, 201)
         parts = path.strip("/").split("/")
@@ -1961,11 +2374,11 @@ class Handler(BaseHTTPRequestHandler):
                     location = preset["location"]
                     if preset["expiry_days"]:
                         from datetime import timedelta
-                        expiry = (date.today() + timedelta(days=preset["expiry_days"])).isoformat()
+                        expiry = (_today() + timedelta(days=preset["expiry_days"])).isoformat()
                 cur = conn.execute(
-                    "INSERT INTO items (name, qty, unit, location, expiry, added) VALUES (?,?,?,?,?,?)",
+                    "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], row["unit"], location, expiry,
-                     date.today().isoformat()))
+                     _today().isoformat()))
                 conn.execute("DELETE FROM shopping WHERE id=?", (int(parts[2]),))
                 conn.commit()
             return self._json({"id": cur.lastrowid}, 201)
@@ -1986,7 +2399,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 for row in rows:
                     cur = conn.execute(
-                        "INSERT INTO items (name, qty, unit, location, expiry, added) VALUES (?,?,?,?,?,?)",
+                        "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                         row)
                     ids.append(cur.lastrowid)
                 conn.commit()
@@ -1997,7 +2410,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "name required"}, 400)
         with db() as conn:
             cur = conn.execute(
-                "INSERT INTO items (name, qty, unit, location, expiry, added) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                 row)
             conn.commit()
         self._json({"id": cur.lastrowid}, 201)
@@ -2038,8 +2451,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "name required"}, 400)
             with db() as conn:
                 cur = conn.execute(
-                    "UPDATE items SET name=?, qty=?, unit=?, location=?, expiry=? WHERE id=?",
-                    row[:5] + (int(parts[2]),))
+                    "UPDATE items SET name=?, qty=?, unit=?, location=?, expiry=?, kind=? WHERE id=?",
+                    row[:5] + (row[6], int(parts[2])))
                 conn.commit()
             if cur.rowcount == 0:
                 return self._json({"error": "not found"}, 404)
@@ -2054,6 +2467,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("UPDATE items SET qty = MAX(qty + ?, 0) WHERE id = ?",
                          (delta, int(parts[2])))
             conn.commit()
+        _check_staples()
         self._json({"ok": True})
 
     def do_DELETE(self):
@@ -2065,8 +2479,8 @@ class Handler(BaseHTTPRequestHandler):
             if bg is not None:
                 os.remove(bg)
             return self._json({"ok": True})
-        if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"]) and parts[2].isdigit():
-            table = "presets" if parts[1] == "presets" else "shopping"
+        if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"], ["api", "staples"]) and parts[2].isdigit():
+            table = {"presets": "presets", "shopping": "shopping", "staples": "staples"}[parts[1]]
             with db() as conn:
                 conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(parts[2]),))
                 conn.commit()
@@ -2080,7 +2494,7 @@ class Handler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM items WHERE id = ?",
                                (int(parts[2]),)).fetchone()
             if row:
-                today = date.today().isoformat()
+                today = _today().isoformat()
                 wasted = 1 if row["expiry"] and row["expiry"] < today else 0
                 conn.execute(
                     "INSERT INTO history (name, qty, unit, location, expiry, added,"
@@ -2089,6 +2503,7 @@ class Handler(BaseHTTPRequestHandler):
                      row["expiry"], row["added"], today, reason, wasted))
                 conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
                 conn.commit()
+        _check_staples()
         self._json({"ok": True})
 
     def log_message(self, *args):

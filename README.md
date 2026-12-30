@@ -155,3 +155,15 @@ unit/best-by expiry, prefills the add form for user confirmation.
 v4.1 Gemini free-tier AI scanning (receipt + item label), Tesseract
 fallback. Key in gemini_key.txt beside app.py (chmod 600) or
 GEMINI_API_KEY env; model override GEMINI_MODEL. Key never in repo.
+
+v4.2 refresh button in header; app time zone setting (default
+America/Los_Angeles) drives dates + 8am expiry reminder, server time
+shown in Settings.
+
+v4.3 cook-from-inventory (cuisine picker, Gemini), staples auto
+shopping, undo toast, duplicate merge with confirmation, cooked
+leftover kind (orange highlight/badge, +3d default), filter/sort,
+shopping grouped by store section.
+
+v4.4 barcode scan (zbar-tools on Pi) + Open Food Facts lookup
+(free, no key; attribution in Settings), prefills add form.
