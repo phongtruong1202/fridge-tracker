@@ -10,3 +10,9 @@ vapid_private.pem
 item-*.jpg
 gemini_key.txt
 backups/
+fridge.db-wal
+fridge.db-shm
+*.db-wal
+*.db-shm
+*.tmp
+.*.tmp

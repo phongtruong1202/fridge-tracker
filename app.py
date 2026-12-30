@@ -43,6 +43,13 @@ MAX_BODY = 32768  # 32 KB; plenty for batch receipt uploads, safe for Pi RAM
 MAX_BATCH = 100
 MAX_QTY = 100000
 _login_attempts = {}  # ip -> [timestamps of failed logins]
+_login_lock = threading.Lock()
+_ocr_sem = threading.Semaphore(1)  # one tesseract/zbar at a time (Pi RAM)
+_ai_sem = threading.Semaphore(2)  # bound concurrent Gemini calls
+_scan_attempts = {}
+_scan_lock = threading.Lock()
+_db_ready = False
+_db_lock = threading.Lock()
 
 
 def _password():
@@ -78,7 +85,7 @@ def _valid_bearer(header):
         return False
     scheme, _, token = header.strip().partition(" ")
     return scheme.lower() == "bearer" and bool(token) and \
-        hmac.compare_digest(token.strip(), API_TOKEN)
+        hmac.compare_digest(token.strip().encode(), API_TOKEN.encode())
 
 
 def _parse_item(d):
@@ -115,7 +122,7 @@ def _token(exp):
 
 def _valid_cookie(header):
     if not PASSWORD:
-        return True
+        return False
     for part in (header or "").split(";"):
         name, _, value = part.strip().partition("=")
         if name == "fridge_auth":
@@ -125,8 +132,31 @@ def _valid_cookie(header):
     return False
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """with conn: commits/rolls back AND closes the handle."""
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def db():
-    conn = sqlite3.connect(DB)
+    global _db_ready
+    if not _db_ready:
+        with _db_lock:
+            if not _db_ready:
+                _init_db()
+                _db_ready = True
+    conn = sqlite3.connect(DB, timeout=10, factory=_ClosingConnection)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=" + ("NORMAL" if os.environ.get("FRIDGE_SQLITE_SYNCHRONOUS", "FULL").upper() == "NORMAL" else "FULL"))
+    return conn
+
+
+def _init_db():
+    conn = sqlite3.connect(DB, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """CREATE TABLE IF NOT EXISTS items (
@@ -213,7 +243,16 @@ def db():
              ("Cheese", 1, "pack", "Fridge", 30), ("Yogurt", 1, "tub", "Fridge", 14),
              ("Frozen Dumplings", 1, "bag", "Freezer", 90), ("Rice", 1, "bag", "Pantry", 180)])
         conn.commit()
-    return conn
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_name "
+                 "ON items(name COLLATE NOCASE)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_expiry ON items(expiry)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_shopping_name "
+                 "ON shopping(name COLLATE NOCASE)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_history_name "
+                 "ON history(name COLLATE NOCASE)")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.commit()
+    conn.close()
 
 
 def _parse_preset(d):
@@ -723,7 +762,7 @@ function fillPreset(id){
   document.getElementById('name').value=p.name;
   document.getElementById('qty').value=p.qty;
   setUnit(p.unit);
-  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry'].includes(p.location)?p.location:'Fridge';
+  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(p.location)?p.location:'Fridge';
   setExpiry(p.expiry_days||0);
   document.getElementById('name').focus();
 }
@@ -732,7 +771,7 @@ async function savePreset(){
   const exp=document.getElementById('expiry').value;
   const days=exp?Math.max(0,daysLeft(exp)||0):0;
   await fetch('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({name,qty:parseFloat(document.getElementById('qty').value)||1,
+    body:JSON.stringify({name,qty:(v=>Number.isFinite(v)?v:1)(parseFloat(document.getElementById('qty').value)),
       unit:document.getElementById('unit').value.trim(),
       location:document.getElementById('location').value,expiry_days:days})});
   loadPresets();
@@ -793,7 +832,7 @@ async function refreshPage(btn){
   icon.style.transition='transform .7s ease';
   icon.style.transform='rotate(360deg)';
   btn.disabled=true;
-  await load();
+  await loadAll();
   btn.disabled=false;
   const t=document.getElementById('toast');
   document.getElementById('toast-undo').style.display='none';
@@ -835,6 +874,13 @@ function expiryHtml(d){ const n=daysLeft(d); if(n===null) return '';
   if(n===0) return '<span class="exp-pill expired">⚠️ expires today</span>';
   if(n<=3) return '<span class="exp-pill soon">⏰ expires in '+n+'d</span>';
   return '<span class="exp-pill">📅 expires '+esc(d)+'</span>'; }
+function localDateStr(d){
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+
+    String(d.getDate()).padStart(2,'0');
+}
+function escAttr(s){
+  return esc(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
 function esc(s){ const e=document.createElement('div'); e.textContent=s; return e.innerHTML; }
 const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗'],[/beef|steak/,'🥩'],
 [/pork|bacon|ham/,'🥓'],[/fish|salmon|tuna|shrimp/,'🐟'],[/rice/,'🍚'],[/bread|loaf|bun/,'🍞'],
@@ -847,7 +893,7 @@ const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗']
 function itemIcon(i){
   if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
   const n=i.name.toLowerCase();
-  const hit=EMOJI.find(([re])=>re.test(n));
+  const hit=EMOJI.find(([re])=>new RegExp('\\b(?:'+re.source+')s?\\b').test(n));
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
 }
 let pendingPhoto=null;
@@ -980,6 +1026,8 @@ function edit(id){
 }
 function cancelEdit(){
   editingId=null;
+  pendingPhoto=null;
+  document.getElementById('photo-state').textContent='';
   document.getElementById('name').value='';
   document.getElementById('qty').value='1';
   setUnit('');
@@ -992,12 +1040,12 @@ async function add(){
   const name=document.getElementById('name').value.trim();
   if(!name) return;
   const payload={name,
-      qty:parseFloat(document.getElementById('qty').value)||1,
+      qty:(v=>Number.isFinite(v)?v:1)(parseFloat(document.getElementById('qty').value)),
       unit:document.getElementById('unit').value.trim(),
       location:document.getElementById('location').value,
       kind:document.getElementById('kind').value,
       expiry:document.getElementById('expiry').value};
-  if(payload.expiry&&payload.expiry<new Date().toISOString().slice(0,10)){
+  if(payload.expiry&&payload.expiry<localDateStr(new Date())){
     if(!confirm('Expiry '+payload.expiry+' is in the past. Add anyway?')) return;
   }
   if(!editingId){
@@ -1138,7 +1186,7 @@ const UNIT_WORDS={pcs:'Pcs',pc:'Pcs',piece:'Pcs',pieces:'Pcs',pack:'pack',packs:
   g:'g',gram:'g',grams:'g',ml:'ml',l:'L',liter:'L',liters:'L',litre:'L',
   gallon:'gallon',gallons:'gallon'};
 function parseDescription(text){
-  let t=' '+text.trim().toLowerCase()+' ';
+  let t=' '+text.normalize('NFC').trim().toLowerCase()+' ';
   let qty=null, unit='', expiryDays=null;
   let m=t.match(/\\b(?:expires?|good for|use within|within)\\s+(?:in\\s+)?(\\d+|one|two|three|four|five|six|seven|a)\\s+(day|days|week|weeks|month|months)\\b/);
   if(m){
@@ -1148,18 +1196,18 @@ function parseDescription(text){
   }
   const unitAlt=Object.keys(UNIT_WORDS).sort((a,b)=>b.length-a.length).join('|');
   const numAlt='\\\\d+(?:\\\\.\\\\d+)?|'+Object.keys(NUM_WORDS).join('|');
-  m=t.match(new RegExp('\\\\b('+numAlt+')\\\\s*(?:x\\\\s*)?('+unitAlt+')\\\\b'));
+  m=t.match(new RegExp('(^|[^\\\\p{L}\\\\p{M}\\\\d])('+numAlt+')\\\\s*(?:x\\\\s*)?('+unitAlt+')(?![\\\\p{L}\\\\p{M}\\\\d])','u'));
   if(m){
-    qty=NUM_WORDS[m[1]]??parseFloat(m[1]);
-    unit=UNIT_WORDS[m[2]];
-    t=t.replace(m[0],' ');
+    qty=NUM_WORDS[m[2]]??parseFloat(m[2]);
+    unit=UNIT_WORDS[m[3]];
+    t=t.replace(m[0],m[1]+' ');
   }else{
-    m=t.match(new RegExp('\\\\b('+numAlt+')\\\\s*x\\\\b'));
-    if(m){qty=NUM_WORDS[m[1]]??parseFloat(m[1]);t=t.replace(m[0],' ');}
+    m=t.match(new RegExp('(^|[^\\\\p{L}\\\\p{M}\\\\d])('+numAlt+')\\\\s*x(?![\\\\p{L}\\\\p{M}\\\\d])','u'));
+    if(m){qty=NUM_WORDS[m[2]]??parseFloat(m[2]);t=t.replace(m[0],m[1]+' ');}
   }
   let name=t.replace(/\\s+/g,' ').trim()
     .replace(/^(of|the)\\s+/,'').replace(/\\s+(of|the)$/,'');
-  name=name.replace(/\\b\\w/g,c=>c.toUpperCase());
+  name=name.replace(/(^|\\s)(\\p{L})/gu,(m,a,c)=>a+c.toUpperCase());
   return {name,qty,unit,expiryDays,
           changed: qty!==null||unit!==''||expiryDays!==null};
 }
@@ -1225,10 +1273,10 @@ async function addStaple(){
   await fetch('/api/staples',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name,min_qty:parseFloat(document.getElementById('staple-min').value)||0})});
   document.getElementById('staple-name').value='';
-  load();
+  loadAll();
 }
 async function delStaple(id){
-  await fetch('/api/staples/'+id,{method:'DELETE'}); load();
+  await fetch('/api/staples/'+id,{method:'DELETE'}); loadAll();
 }
 async function toggleHist(){
   const b=document.getElementById('hist-box');
@@ -1310,7 +1358,7 @@ function renderReceiptReview(){
     <div class="item">
       <input type="checkbox" id="rc-on-${i}" checked style="width:22px;height:22px;flex:0 0 22px">
       <div class="grow">
-        <input id="rc-name-${i}" value="${esc(it.name)}" style="width:100%;box-sizing:border-box">
+        <input id="rc-name-${i}" value="${escAttr(it.name)}" style="width:100%;box-sizing:border-box">
         <div class="meta">${esc(it.location)} · expiry +${it.expiry_days}d · $${it.price.toFixed(2)}</div>
       </div>
       <input id="rc-qty-${i}" type="number" step="any" min="0" value="${it.qty}" style="width:70px;flex:0 0 70px">
@@ -1324,7 +1372,7 @@ async function confirmReceipt(){
   receiptItems.forEach((it,i)=>{
     if(!document.getElementById('rc-on-'+i).checked) return;
     const d=new Date(); d.setDate(d.getDate()+(it.expiry_days||0));
-    const exp=it.expiry_days?d.toISOString().slice(0,10):'';
+    const exp=it.expiry_days?localDateStr(d):'';
     chosen.push({name:document.getElementById('rc-name-'+i).value.trim(),
       qty:parseFloat(document.getElementById('rc-qty-'+i).value)||1,
       unit:it.unit,location:it.location,expiry:exp,
@@ -1390,8 +1438,14 @@ def _b64u_dec(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
+_vapid_cache = None
+
+
 def _vapid_keys():
     """Load or create the VAPID keypair. Returns (private_key, public_b64u)."""
+    global _vapid_cache
+    if _vapid_cache:
+        return _vapid_cache
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     path = os.path.join(HERE, "vapid_private.pem")
@@ -1410,7 +1464,8 @@ def _vapid_keys():
         os.replace(tmp, path)
     pub = key.public_key().public_numbers()
     raw = b"\x04" + pub.x.to_bytes(32, "big") + pub.y.to_bytes(32, "big")
-    return key, _b64u(raw)
+    _vapid_cache = (key, _b64u(raw))
+    return _vapid_cache
 
 
 def _send_push(sub, payload):
@@ -1456,8 +1511,20 @@ def _send_push(sub, payload):
         "TTL": "86400",
         "Authorization": f"vapid t={jwt}, k={vapid_pub}",
     })
+    host = (urlparse(endpoint).hostname or "").lower()
+    if not (host.endswith((".push.apple.com", ".googleapis.com",
+                            ".push.services.mozilla.com", ".notify.windows.com"))
+            or host in ("web.push.apple.com", "fcm.googleapis.com")):
+        raise ValueError("unapproved push endpoint")
+    import ipaddress, socket
+    for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError("push endpoint resolves to non-public address")
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as resp:
             return resp.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -1521,19 +1588,26 @@ BACKUP_KEEP = 14
 def _auto_backup():
     """Daily snapshot of fridge.db into backups/, keep last 14."""
     today = _today().isoformat()
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
     dest = os.path.join(BACKUP_DIR, f"fridge-{today}.db")
     if os.path.exists(dest):
         return
+    tmp = dest + f".tmp{os.getpid()}"
     src = sqlite3.connect(DB)
     try:
-        dst = sqlite3.connect(dest)
+        dst = sqlite3.connect(tmp)
         try:
             src.backup(dst)
+            ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
         finally:
             dst.close()
     finally:
         src.close()
+    if ok != "ok":
+        os.remove(tmp)
+        raise RuntimeError(f"backup integrity check failed: {ok}")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
     files = sorted(f for f in os.listdir(BACKUP_DIR)
                    if f.startswith("fridge-") and f.endswith(".db"))
     for old in files[:-BACKUP_KEEP]:
@@ -1553,12 +1627,23 @@ def _notify_loop():
             if _now().hour >= 8:
                 _notify_expiring()
             _auto_backup()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"background loop error: {type(e).__name__}: {e}", flush=True)
         time.sleep(3600)
 
 
+_icon_cache = {}
+
+
 def _icon_png(size):
+    if size in _icon_cache:
+        return _icon_cache[size]
+    data = _icon_png_uncached(size)
+    _icon_cache[size] = data
+    return data
+
+
+def _icon_png_uncached(size):
     """Simple generated app icon: teal rounded square, white fridge."""
     def px(x, y):
         m = size * 0.06
@@ -1598,7 +1683,14 @@ self.addEventListener('install', e => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(clients.claim()));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
-  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+  const path = new URL(e.request.url).pathname;
+  e.respondWith(fetch(e.request).then(r => {
+    if (r.ok && (path === '/' || path === '/api/bootstrap')) {
+      const copy = r.clone();
+      caches.open('fridge-v1').then(c => c.put(e.request, copy));
+    }
+    return r;
+  }).catch(() => caches.match(e.request)));
 });
 self.addEventListener('push', e => {
   let d = {title: 'Fridge Tracker', body: 'Items expiring soon', url: '/'};
@@ -1631,7 +1723,7 @@ _SKIP_WORDS = ("COUPON", "SUBTOTAL", "TOTAL", "TAX", "CHANGE", "CASH", "VISA",
 
 
 
-_KNOWN_FOODS = [
+_KNOWN_FOODS = ["cashews", "cashew", 
     "chicken breast", "ground beef", "ground pork", "coconut", "tofu",
     "eggs", "egg", "milk", "cheese", "yogurt", "butter", "rice", "bread",
     "dumplings", "noodles", "salmon", "shrimp", "pork", "beef", "chicken",
@@ -1648,7 +1740,7 @@ def _clean_receipt_name(name):
     """Trim OCR receipt names toward the food itself, no AI needed."""
     name = re.sub(r"\[.*$", "", name)
     name = re.split(r"\bw/o\b|\bwithout\b", name, flags=re.IGNORECASE)[0]
-    name = re.sub(r"[^A-Za-z0-9 /&'-]", " ", name)
+    name = re.sub(r"[^\w /&'-]", " ", name, flags=re.UNICODE)
     words = [w for w in name.split() if len(w) > 1 or w.isdigit()]
     lowered = " ".join(words).lower()
     for food in sorted(_KNOWN_FOODS, key=len, reverse=True):
@@ -1709,6 +1801,8 @@ def parse_receipt(text):
         name = _clean_receipt_name(name)
         items.append({"name": name, "qty": qty, "unit": unit,
                       "location": location, "expiry_days": expiry_days,
+                      "expiry": (_today() + timedelta(days=expiry_days)).isoformat()
+                      if expiry_days else "",
                       "price": price})
         i += 1
     return items[:100]
@@ -1760,13 +1854,20 @@ TIMEZONES = ("America/Los_Angeles", "America/Denver", "America/Chicago",
              "America/New_York", "Asia/Ho_Chi_Minh", "UTC")
 
 
+_tz_cache = None
+
+
 def _tz_name():
+    global _tz_cache
+    if _tz_cache:
+        return _tz_cache
     try:
         with db() as conn:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key='timezone'").fetchone()
         if row and row[0] in TIMEZONES:
-            return row[0]
+            _tz_cache = row[0]
+            return _tz_cache
     except Exception:
         pass
     return "America/Los_Angeles"
@@ -1821,7 +1922,7 @@ def _gemini_json(img, prompt):
         data=payload,
         headers={"Content-Type": "application/json", "x-goog-api-key": key})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _ai_sem, urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read(1_000_000))
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         out = json.loads(text)
@@ -1875,6 +1976,7 @@ def _ai_receipt_candidates(img):
             "name": str(it["name"]).strip()[:100], "qty": qty,
             "unit": str(it.get("unit") or "")[:20], "location": loc,
             "expiry": (_today() + timedelta(days=days)).isoformat() if days else "",
+            "expiry_days": days,
             "price": price if math.isfinite(price) else 0.0,
         })
     return cands or None
@@ -1882,20 +1984,20 @@ def _ai_receipt_candidates(img):
 
 
 SECTION_KEYWORDS = [
-    ("Produce", "spinach lettuce tomato potato onion garlic carrot avocado banana apple orange lemon mushroom coconut cucumber pepper herb cilantro"),
-    ("Meat", "chicken beef pork bacon sausage ham turkey lamb ground"),
-    ("Seafood", "fish salmon shrimp crab squid tuna"),
-    ("Dairy & Eggs", "milk cheese yogurt butter egg eggs cream tofu"),
+    ("Produce", "spinach lettuce tomato potato onion garlic carrot avocado banana apple orange lemon mushroom coconut cucumber pepper herb cilantro pineapple eggplant"),
+    ("Meat", "chicken beef pork bacon sausage ham turkey lamb ground steak hamburger meatball"),
+    ("Seafood", "fish salmon shrimp crab squid tuna catfish"),
     ("Frozen", "frozen dumpling ice"),
-    ("Bakery", "bread loaf bun cake"),
-    ("Pantry", "rice noodle pasta flour sugar salt sauce oil can jar cereal coffee tea"),
+    ("Dairy & Eggs", "milk cheese yogurt butter buttermilk egg eggs cream tofu"),
+    ("Bakery", "bread loaf bun cake cornbread bagel muffin graham cracker"),
+    ("Pantry", "rice noodle pasta flour sugar salt sauce oil can jar cereal coffee tea cashew almond peanut walnut"),
 ]
 
 
 def _section(name):
-    low = " " + name.lower() + " "
+    low = name.lower()
     for section, words in SECTION_KEYWORDS:
-        if any(w in low for w in words.split()):
+        if re.search(r"\b(?:" + "|".join(words.split()) + r")(?:es|s)?\b", low):
             return section
     return "Other"
 
@@ -1903,15 +2005,13 @@ def _section(name):
 def _check_staples():
     """Auto-add staples at/below minimum to shopping list."""
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        totals = {r[0].lower(): r[1] for r in conn.execute(
+            "SELECT name, COALESCE(SUM(qty),0) FROM items GROUP BY name COLLATE NOCASE")}
+        in_list = {r[0].lower() for r in conn.execute("SELECT name FROM shopping")}
         for st in conn.execute("SELECT * FROM staples").fetchall():
-            total = conn.execute(
-                "SELECT COALESCE(SUM(qty),0) FROM items WHERE name = ? COLLATE NOCASE",
-                (st["name"],)).fetchone()[0]
-            if total <= st["min_qty"]:
-                exists = conn.execute(
-                    "SELECT 1 FROM shopping WHERE name = ? COLLATE NOCASE",
-                    (st["name"],)).fetchone()
-                if not exists:
+            if totals.get(st["name"].lower(), 0) <= st["min_qty"]:
+                if st["name"].lower() not in in_list:
                     conn.execute(
                         "INSERT INTO shopping (name, qty, unit, added) VALUES (?,?,?,?)",
                         (st["name"], 1, st["unit"], _today().isoformat()))
@@ -1931,7 +2031,7 @@ def _gemini_text(prompt):
         f"{GEMINI_MODEL}:generateContent", data=payload,
         headers={"Content-Type": "application/json", "x-goog-api-key": key})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _ai_sem, urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read(1_000_000))
         out = json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
         return out if isinstance(out, dict) else None
@@ -1939,15 +2039,124 @@ def _gemini_text(prompt):
         return None
 
 
+_gzip_cache = {}
+
+
+def _gzip_cached(body):
+    key = hash(body)
+    hit = _gzip_cache.get(key)
+    if hit is None:
+        if len(_gzip_cache) > 8:
+            _gzip_cache.clear()
+        hit = gzip.compress(body, 6)
+        _gzip_cache[key] = hit
+    return hit
+
+
+def _run_ocr(cmd, data, timeout):
+    with _ocr_sem:
+        return subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+
+
+def _image_ok(data, max_pixels=25_000_000):
+    """Reject decompression bombs: parse JPEG/PNG/WebP dimensions."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            w = int.from_bytes(data[16:20], "big")
+            h = int.from_bytes(data[20:24], "big")
+            return 0 < w <= 8000 and 0 < h <= 8000 and w * h <= max_pixels
+        if data[:3] == b"\xff\xd8\xff":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    return False
+                marker = data[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2):
+                    h = int.from_bytes(data[i + 5:i + 7], "big")
+                    w = int.from_bytes(data[i + 7:i + 9], "big")
+                    return 0 < w <= 8000 and 0 < h <= 8000 and w * h <= max_pixels
+                seg = int.from_bytes(data[i + 2:i + 4], "big")
+                if seg < 2:
+                    return False
+                i += 2 + seg
+            return False
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            if data[12:16] == b"VP8X" and len(data) >= 30:
+                w = int.from_bytes(data[24:27], "little") + 1
+                h = int.from_bytes(data[27:30], "little") + 1
+                return 0 < w <= 8000 and 0 < h <= 8000 and w * h <= max_pixels
+            return len(data) <= 4 * 1024 * 1024
+    except Exception:
+        return False
+    return False
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _sem = threading.BoundedSemaphore(16)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(timeout=5):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30  # drop idle keep-alive threads (iOS)
+
+    def parse_request(self):
+        self._body_read = 0
+        self._body_expected = 0
+        self._body_invalid = False
+        ok = super().parse_request()
+        if ok:
+            te = self.headers.get_all("Transfer-Encoding", []) or []
+            cl = self.headers.get_all("Content-Length", []) or []
+            self._body_invalid = bool(te) or len(cl) > 1
+            if cl and not self._body_invalid:
+                try:
+                    self._body_expected = int(cl[0])
+                    if self._body_expected < 0:
+                        self._body_invalid = True
+                except (TypeError, ValueError):
+                    self._body_invalid = True
+        return ok
+
+    def _read(self, n):
+        data = self.rfile.read(n)
+        self._body_read += len(data)
+        return data
 
     def _send(self, code, ctype, body, extra=None):
         extra = dict(extra or {})
         if (len(body) > 512 and "gzip" in (self.headers.get("Accept-Encoding") or "")
                 and ctype.startswith(("text/", "application/json"))):
-            body = gzip.compress(body, 6)
+            body = _gzip_cached(body)
             extra["Content-Encoding"] = "gzip"
+        unread = getattr(self, "_body_invalid", False) or \
+            getattr(self, "_body_read", 0) < getattr(self, "_body_expected", 0)
+        if unread and not getattr(self, "_body_invalid", False):
+            rem = self._body_expected - self._body_read
+            if 0 < rem <= 8192:  # drain tiny unread body: no TCP RST race
+                try:
+                    self._read(rem)
+                    unread = self._body_read < self._body_expected
+                except OSError:
+                    pass
+        if unread:
+            self.close_connection = True
+            extra["Connection"] = "close"
         self._headers(code, ctype, len(body), extra)
         if body:
             self.wfile.write(body)
@@ -1959,8 +2168,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                         "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                         "connect-src 'self'; worker-src 'self'; manifest-src 'self'; "
+                         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Permissions-Policy",
+                         "camera=(self), microphone=(), geolocation=(), payment=()")
         if not (extra and "Cache-Control" in extra):
             self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1968,19 +2185,69 @@ class Handler(BaseHTTPRequestHandler):
     def _rate_limited(self):
         ip = self.client_address[0]
         now = time.time()
-        attempts = [t for t in _login_attempts.get(ip, []) if now - t < 300]
-        _login_attempts[ip] = attempts
-        return len(attempts) >= 10
+        with _login_lock:
+            if len(_login_attempts) > 1000:
+                for k in [k for k, v in _login_attempts.items()
+                          if not v or now - v[-1] >= 300]:
+                    del _login_attempts[k]
+            attempts = [t for t in _login_attempts.get(ip, []) if now - t < 300]
+            _login_attempts[ip] = attempts
+            return len(attempts) >= 10
+
+    def _take_attempt(self):
+        ip, now = self.client_address[0], time.time()
+        with _login_lock:
+            attempts = [t for t in _login_attempts.get(ip, []) if now - t < 300]
+            if len(attempts) >= 10:
+                _login_attempts[ip] = attempts
+                return None
+            attempts.append(now)
+            _login_attempts[ip] = attempts
+            return now
+
+    def _release_attempt(self, stamp):
+        if stamp is None:
+            return
+        with _login_lock:
+            attempts = _login_attempts.get(self.client_address[0], [])
+            if stamp in attempts:
+                attempts.remove(stamp)
 
     def _record_fail(self):
         ip = self.client_address[0]
         now = time.time()
-        attempts = [t for t in _login_attempts.get(ip, []) if now - t < 300]
-        attempts.append(now)
-        _login_attempts[ip] = attempts
+        with _login_lock:
+            attempts = [t for t in _login_attempts.get(ip, []) if now - t < 300]
+            attempts.append(now)
+            _login_attempts[ip] = attempts
         time.sleep(1)
 
+    def _scan_allowed(self):
+        ip, now = self.client_address[0], time.time()
+        with _scan_lock:
+            hits = [t for t in _scan_attempts.get(ip, []) if now - t < 300]
+            if len(hits) >= 20:
+                _scan_attempts[ip] = hits
+                return False
+            hits.append(now)
+            _scan_attempts[ip] = hits
+            return True
+
+    def _cookie_authed(self):
+        return _valid_cookie(self.headers.get("Cookie"))
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True  # non-browser clients (Shortcuts) send no Origin
+        return urlparse(origin).netloc == (self.headers.get("Host") or "")
+
     def _authed(self):
+        if not PASSWORD and not API_TOKEN:
+            return False  # fail closed: no credentials configured
+        if self.command in ("POST", "PATCH", "DELETE") and not self._origin_ok():
+            self._origin_blocked = True
+            return False
         if _valid_cookie(self.headers.get("Cookie")):
             return True
         auth = self.headers.get("Authorization")
@@ -1999,6 +2266,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, "text/html; charset=utf-8", body)
 
     def _json(self, obj, code=200):
+        if code == 401 and getattr(self, "_origin_blocked", False):
+            code = 403
         self._send(code, "application/json", json.dumps(obj).encode())
 
     def _body(self, allow_list=False):
@@ -2009,7 +2278,7 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             return None
         try:
-            parsed = json.loads(self.rfile.read(n) or b"{}")
+            parsed = json.loads(self._read(n) or b"{}")
         except json.JSONDecodeError:
             return {}
         if isinstance(parsed, dict):
@@ -2026,12 +2295,19 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > cap:
             return None
         try:
-            parsed = json.loads(self.rfile.read(n) or b"{}")
+            parsed = json.loads(self._read(n) or b"{}")
         except json.JSONDecodeError:
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
     def do_GET(self):
+        if urlparse(self.path).path == "/healthz":
+            try:
+                with db() as conn:
+                    conn.execute("SELECT 1 FROM items LIMIT 1")
+                return self._json({"ok": True})
+            except Exception as e:
+                return self._json({"ok": False, "error": type(e).__name__}, 500)
         path = urlparse(self.path).path
         if path == "/manifest.webmanifest":
             return self._send(200, "application/manifest+json", MANIFEST)
@@ -2059,12 +2335,17 @@ class Handler(BaseHTTPRequestHandler):
                 item_id = int(path.rsplit("/", 1)[1])
             except ValueError:
                 return self._json({"error": "not found"}, 404)
+            with db() as conn:
+                row = conn.execute("SELECT photo FROM items WHERE id=?",
+                                   (item_id,)).fetchone()
+            if not row or not row[0]:
+                return self._json({"error": "not found"}, 404)
             fpath = os.path.join(HERE, f"item-{item_id}.jpg")
             if not os.path.exists(fpath):
                 return self._json({"error": "not found"}, 404)
             with open(fpath, "rb") as f:
                 data = f.read()
-            etag = '"%x-%x"' % (len(data), int(os.path.getmtime(fpath)))
+            etag = '"%x-%x"' % (len(data), os.stat(fpath).st_mtime_ns)
             if self.headers.get("If-None-Match") == etag:
                 return self._send(304, "image/jpeg", b"", {"ETag": etag})
             return self._send(200, "image/jpeg", data,
@@ -2131,24 +2412,48 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"history": rows, "total": total,
                                "wasted": wasted, "top": top})
         elif path == "/api/export.csv":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             with db() as conn:
                 rows = conn.execute(
                     "SELECT name, qty, unit, location, expiry, added FROM items ORDER BY name COLLATE NOCASE").fetchall()
             def q(v):
-                return '"' + str(v).replace('"', '""') + '"'
+                v = str(v)
+                if v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                    v = "'" + v
+                return '"' + v.replace('"', '""') + '"'
             lines = ["name,qty,unit,location,expiry,added"] + [
                 ",".join(q(r[k]) for k in ("name", "qty", "unit", "location", "expiry", "added"))
                 for r in rows]
-            body = ("\n".join(lines) + "\n").encode()
+            body = ("\n".join(lines) + "\n").encode("utf-8-sig")
             self._headers(200, "text/csv; charset=utf-8", len(body),
                           {"Content-Disposition": "attachment; filename=fridge-inventory.csv"})
             self.wfile.write(body)
         elif path == "/api/backup.db":
-            with open(DB, "rb") as f:
-                body = f.read()
-            self._headers(200, "application/octet-stream", len(body),
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            tmp = os.path.join(HERE, f".backup-tmp{os.getpid()}-{threading.get_ident()}.db")
+            src = sqlite3.connect(DB)
+            try:
+                dst = sqlite3.connect(tmp)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            size = os.path.getsize(tmp)
+            self._headers(200, "application/octet-stream", size,
                           {"Content-Disposition": "attachment; filename=fridge-backup.db"})
-            self.wfile.write(body)
+            try:
+                with open(tmp, "rb") as f:
+                    while True:
+                        chunk = f.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            finally:
+                os.remove(tmp)
         elif path == "/api/presets":
             with db() as conn:
                 rows = conn.execute("SELECT * FROM presets ORDER BY name COLLATE NOCASE").fetchall()
@@ -2156,7 +2461,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/shopping":
             with db() as conn:
                 rows = conn.execute("SELECT * FROM shopping ORDER BY name COLLATE NOCASE").fetchall()
-            self._json([dict(r) for r in rows])
+            self._json([{**dict(r), "section": _section(r["name"])} for r in rows])
         elif path == "/api/items":
             with db() as conn:
                 rows = conn.execute(
@@ -2184,21 +2489,24 @@ class Handler(BaseHTTPRequestHandler):
                 img = base64.b64decode(str(d.get("image") or ""), validate=True)
             except Exception:
                 return self._json({"error": "invalid image"}, 400)
-            if not img.startswith(b"\xff\xd8"):
-                return self._json({"error": "JPEG only"}, 400)
+            if not img.startswith(b"\xff\xd8") or not _image_ok(img):
+                return self._json({"error": "JPEG only, reasonable size"}, 400)
             with db() as conn:
                 row = conn.execute("SELECT id FROM items WHERE id=?", (item_id,)).fetchone()
                 if not row:
                     return self._json({"error": "not found"}, 404)
                 fpath = os.path.join(HERE, f"item-{item_id}.jpg")
-                with open(fpath + ".tmp", "wb") as f:
+                tmp = fpath + f".tmp{os.getpid()}-{threading.get_ident()}"
+                with open(tmp, "wb") as f:
                     f.write(img)
-                os.replace(fpath + ".tmp", fpath)
+                os.replace(tmp, fpath)
                 conn.execute("UPDATE items SET photo=? WHERE id=?",
                              (int(time.time()), item_id))
                 conn.commit()
             return self._json({"ok": True})
         if path == "/api/item-scan":
+            if not self._scan_allowed():
+                return self._json({"error": "Too many scans. Wait a few minutes."}, 429)
             d0 = self._body_big()
             if d0 is None:
                 return self._json({"error": "image too large"}, 413)
@@ -2206,8 +2514,8 @@ class Handler(BaseHTTPRequestHandler):
                 img0 = base64.b64decode(str(d0.get("image") or ""), validate=True)
             except Exception:
                 return self._json({"error": "invalid image"}, 400)
-            if not (img0.startswith(b"\xff\xd8") or img0.startswith(b"\x89PNG")):
-                return self._json({"error": "JPEG or PNG only"}, 400)
+            if not _image_ok(img0):
+                return self._json({"error": "JPEG or PNG only, reasonable size"}, 400)
             ai_out = _gemini_json(img0, ITEM_AI_PROMPT)
             if ai_out and str(ai_out.get("name") or "").strip():
                 expiry = str(ai_out.get("expiry") or "")
@@ -2229,14 +2537,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(
                     {"error": "OCR not installed on the Pi: sudo apt install -y tesseract-ocr"}, 501)
             try:
-                proc = subprocess.run(
+                proc = _run_ocr(
                     ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6",
-                     "-c", "preserve_interword_spaces=1"],
-                    input=img0, capture_output=True, timeout=60)
+                     "-c", "preserve_interword_spaces=1"], img0, 60)
             except subprocess.TimeoutExpired:
                 return self._json({"error": "OCR timed out"}, 504)
             return self._json(parse_item_label(proc.stdout.decode("utf-8", "replace")))
         if path == "/api/barcode":
+            if not self._scan_allowed():
+                return self._json({"error": "Too many scans. Wait a few minutes."}, 429)
             d = self._body_big()
             if d is None:
                 return self._json({"error": "image too large"}, 413)
@@ -2246,14 +2555,13 @@ class Handler(BaseHTTPRequestHandler):
                     img = base64.b64decode(str(d.get("image") or ""), validate=True)
                 except Exception:
                     return self._json({"error": "invalid image"}, 400)
-                if not (img.startswith(b"\xff\xd8") or img.startswith(b"\x89PNG")):
+                if not _image_ok(img):
                     return self._json({"error": "JPEG or PNG only"}, 400)
                 if not shutil.which("zbarimg"):
                     return self._json({"error": "Barcode decoder not installed on the Pi: "
                                        "sudo apt install -y zbar-tools"}, 501)
                 try:
-                    proc = subprocess.run(["zbarimg", "--raw", "-q", "-"],
-                                          input=img, capture_output=True, timeout=30)
+                    proc = _run_ocr(["zbarimg", "--raw", "-q", "-"], img, 30)
                 except subprocess.TimeoutExpired:
                     return self._json({"error": "barcode decode timed out"}, 504)
                 found = re.findall(r"\d{8,14}", proc.stdout.decode("utf-8", "replace"))
@@ -2292,6 +2600,8 @@ class Handler(BaseHTTPRequestHandler):
                                "source": "openfoodfacts"})
         if path == "/api/cook":
             d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
             cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
             ids = d.get("ids")
             with db() as conn:
@@ -2331,11 +2641,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"recipes": recipes})
         if path == "/api/staples":
             d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
             name = str(d.get("name") or "").strip()[:100]
             if not name:
                 return self._json({"error": "name required"}, 400)
             try:
-                min_qty = float(d.get("min_qty") or 1)
+                min_qty = float(d.get("min_qty") if d.get("min_qty") is not None else 1)
             except (TypeError, ValueError):
                 min_qty = 1.0
             if not math.isfinite(min_qty) or min_qty < 0 or min_qty > 100000:
@@ -2349,6 +2661,8 @@ class Handler(BaseHTTPRequestHandler):
             _check_staples()
             return self._json({"ok": True})
         if path == "/api/receipt/photo":
+            if not self._scan_allowed():
+                return self._json({"error": "Too many scans. Wait a few minutes."}, 429)
             d = self._body_big()
             if d is None:
                 return self._json({"error": "image too large"}, 413)
@@ -2356,7 +2670,7 @@ class Handler(BaseHTTPRequestHandler):
                 img = base64.b64decode(str(d.get("image") or ""), validate=True)
             except Exception:
                 return self._json({"error": "invalid image"}, 400)
-            if not (img.startswith(b"\xff\xd8") or img.startswith(b"\x89PNG")):
+            if not _image_ok(img):
                 return self._json({"error": "JPEG or PNG only"}, 400)
             ai_cands = _ai_receipt_candidates(img)
             if ai_cands:
@@ -2370,10 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(
                     {"error": "No AI key and OCR not installed: sudo apt install -y tesseract-ocr"}, 501)
             try:
-                proc = subprocess.run(
+                proc = _run_ocr(
                     ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6",
-                     "-c", "preserve_interword_spaces=1"],
-                    input=img, capture_output=True, timeout=60)
+                     "-c", "preserve_interword_spaces=1"], img, 60)
             except subprocess.TimeoutExpired:
                 return self._json({"error": "OCR timed out, try a clearer photo"}, 504)
             text = proc.stdout.decode("utf-8", "replace")
@@ -2429,6 +2742,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
             return self._json({"ids": ids, "count": len(ids), "skipped": skipped}, 201)
         if path == "/api/push/subscribe":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
@@ -2436,9 +2751,21 @@ class Handler(BaseHTTPRequestHandler):
             endpoint = str(d.get("endpoint") or "")
             p256dh = str(keys.get("p256dh") or "")
             auth = str(keys.get("auth") or "")
-            if not endpoint.startswith("https://") or not p256dh or not auth:
+            host = (urlparse(endpoint).hostname or "").lower()
+            allowed = host.endswith((".push.apple.com", ".googleapis.com",
+                                      ".push.services.mozilla.com",
+                                      ".notify.windows.com")) or host in (
+                "web.push.apple.com", "fcm.googleapis.com")
+            try:
+                keys_ok = len(_b64u_dec(p256dh)) == 65 and len(_b64u_dec(auth)) == 16
+            except Exception:
+                keys_ok = False
+            if not endpoint.startswith("https://") or not allowed or not keys_ok:
                 return self._json({"error": "invalid subscription"}, 400)
             with db() as conn:
+                if conn.execute("SELECT COUNT(*) FROM push_subs").fetchone()[0] >= 20:
+                    conn.execute("DELETE FROM push_subs WHERE endpoint IN "
+                                 "(SELECT endpoint FROM push_subs ORDER BY created LIMIT 1)")
                 conn.execute(
                     "INSERT INTO push_subs (endpoint, p256dh, auth, created) VALUES (?,?,?,?) "
                     "ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth",
@@ -2452,6 +2779,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "Install python3-cryptography on the Pi first."}, 501)
             return self._json({"ok": True, "sent": sent})
         if path == "/api/settings":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
@@ -2468,6 +2797,9 @@ class Handler(BaseHTTPRequestHandler):
                     allowed["dim"] = str(max(0, min(90, int(float(d["dim"])))))
                 except (TypeError, ValueError):
                     pass
+            global _tz_cache
+            if "timezone" in allowed:
+                _tz_cache = allowed["timezone"]
             with db() as conn:
                 for k, v in allowed.items():
                     conn.execute("INSERT INTO settings (key, value) VALUES (?,?) "
@@ -2475,13 +2807,15 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
             return self._json({"ok": True, "saved": allowed})
         if path == "/api/background":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 n = -1
             if n <= 0 or n > 4 * 1024 * 1024:
                 return self._json({"error": "image must be under 4 MB"}, 413)
-            data = self.rfile.read(n)
+            data = self._read(n)
             if data[:3] == b"\xff\xd8\xff":
                 ext = ".jpg"
             elif data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -2490,35 +2824,43 @@ class Handler(BaseHTTPRequestHandler):
                 ext = ".webp"
             else:
                 return self._json({"error": "not a JPEG, PNG, or WebP image"}, 400)
+            if not _image_ok(data):
+                return self._json({"error": "image dimensions unreasonable"}, 400)
             for old_ext in BG_EXTS:
                 old = os.path.join(HERE, "background" + old_ext)
                 if os.path.exists(old):
                     os.remove(old)
-            tmp = os.path.join(HERE, "background.tmp")
+            tmp = os.path.join(HERE, f"background.tmp{os.getpid()}-{threading.get_ident()}")
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, os.path.join(HERE, "background" + ext))
             return self._json({"ok": True, "bytes": len(data)}, 201)
         if path == "/api/password":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             global PASSWORD
             if os.environ.get("FRIDGE_PASSWORD"):
                 return self._json({"error": "password is set by environment variable"}, 400)
-            if self._rate_limited():
+            stamp = self._take_attempt()
+            if stamp is None:
                 return self._json({"error": "Too many tries. Wait 5 minutes."}, 429)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
             current = str(d.get("current") or "")
-            new = str(d.get("new") or "")
-            if not PASSWORD or not hmac.compare_digest(current, PASSWORD):
-                self._record_fail()
+            new = str(d.get("new") or "").strip()
+            if not PASSWORD or not hmac.compare_digest(current.encode(), PASSWORD.encode()):
+                time.sleep(1)
                 return self._json({"error": "Current password is wrong."}, 401)
+            self._release_attempt(stamp)
             if len(new) < 8 or len(new) > 200:
                 return self._json({"error": "New password must be 8-200 characters."}, 400)
             tmp = os.path.join(HERE, "password.txt.tmp")
-            with open(tmp, "w") as f:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
                 f.write(new)
-            os.chmod(tmp, 0o600)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, os.path.join(HERE, "password.txt"))
             PASSWORD = new
             return self._json({"ok": True})
@@ -2569,7 +2911,8 @@ class Handler(BaseHTTPRequestHandler):
                 cur = conn.execute(
                     "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], row["unit"], location, expiry,
-                     _today().isoformat()))
+                     _today().isoformat(),
+                     "household" if location in ("Household", "Bathroom") else "raw"))
                 conn.execute("DELETE FROM shopping WHERE id=?", (int(parts[2]),))
                 conn.commit()
             return self._json({"id": cur.lastrowid}, 201)
@@ -2607,7 +2950,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"id": cur.lastrowid}, 201)
 
     def _do_login(self):
-        if self._rate_limited():
+        stamp = self._take_attempt()
+        if stamp is None:
             return self._login("Too many tries. Wait 5 minutes.")
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -2615,16 +2959,19 @@ class Handler(BaseHTTPRequestHandler):
             n = -1
         if n < 0 or n > MAX_BODY:
             return self._login("Request too large.")
-        form = parse_qs(self.rfile.read(n).decode(errors="replace"))
+        form = parse_qs(self._read(n).decode(errors="replace"))
         given = (form.get("password") or [""])[0]
-        if PASSWORD and hmac.compare_digest(given, PASSWORD):
+        if PASSWORD and hmac.compare_digest(given.encode(), PASSWORD.encode()):
+            self._release_attempt(stamp)
             exp = int(time.time()) + COOKIE_DAYS * 86400
             cookie = (f"fridge_auth={exp}.{_token(exp)}; Path=/; "
-                      f"Max-Age={COOKIE_DAYS * 86400}; HttpOnly; SameSite=Lax")
+                      f"Max-Age={COOKIE_DAYS * 86400}; HttpOnly; SameSite=Lax"
+                      + ("; Secure" if (self.headers.get("X-Forwarded-Proto") == "https"
+                                         or (self.headers.get("Host") or "").endswith(".ts.net")) else ""))
             self._headers(303, "text/plain", 0,
                           {"Location": "/", "Set-Cookie": cookie})
             return
-        self._record_fail()
+        time.sleep(1)
         return self._login("Wrong password.")
 
     def do_PATCH(self):
@@ -2655,8 +3002,8 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             delta = 0.0
         with db() as conn:
-            conn.execute("UPDATE items SET qty = MAX(qty + ?, 0) WHERE id = ?",
-                         (delta, int(parts[2])))
+            conn.execute("UPDATE items SET qty = MIN(MAX(qty + ?, 0), ?) WHERE id = ?",
+                         (delta, MAX_QTY, int(parts[2])))
             conn.commit()
         _check_staples()
         self._json({"ok": True})
@@ -2694,6 +3041,10 @@ class Handler(BaseHTTPRequestHandler):
                      row["expiry"], row["added"], today, reason, wasted))
                 conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
                 conn.commit()
+            try:
+                os.remove(os.path.join(HERE, f"item-{int(parts[2])}.jpg"))
+            except OSError:
+                pass
         _check_staples()
         self._json({"ok": True})
 
@@ -2701,10 +3052,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def handle_error(self, request, client_address):
-        pass  # phones closing pages mid-load is normal, not an error
+        import sys, traceback
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return  # phones closing pages mid-load is normal
+        traceback.print_exc()
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
+    for _secret in ("password.txt", "api_token.txt", "gemini_key.txt",
+                    "vapid_private.pem", "fridge.db"):
+        _sp = os.path.join(HERE, _secret)
+        if os.path.exists(_sp):
+            try:
+                os.chmod(_sp, 0o600)
+            except OSError:
+                pass
     db().close()
     if not PASSWORD:
         print("WARNING: no password set (FRIDGE_PASSWORD or password.txt) -- "
@@ -2715,7 +3079,7 @@ if __name__ == "__main__":
     # created it yet at boot -- retry for up to a minute instead of dying.
     for attempt in range(30):
         try:
-            ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
+            BoundedHTTPServer((BIND, PORT), Handler).serve_forever()
             break
         except OSError:
             if attempt == 29:
