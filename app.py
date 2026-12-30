@@ -757,7 +757,7 @@ async function scanReceipt(input){
     const scale=Math.min(1,2000/Math.max(img.width,img.height));
     const c=document.createElement('canvas');
     c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
-    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    const ctx=c.getContext('2d');ctx.filter='grayscale(1) contrast(1.4)';ctx.drawImage(img,0,0,c.width,c.height);
     const dataUrl=c.toDataURL('image/jpeg',0.88);
     const r=await fetch('/api/receipt/photo',{method:'POST',
       headers:{'Content-Type':'application/json'},
@@ -1074,36 +1074,42 @@ _SKIP_WORDS = ("COUPON", "SUBTOTAL", "TOTAL", "TAX", "CHANGE", "CASH", "VISA",
 
 
 def parse_receipt(text):
-    """Parse pasted receipt text into candidate items for user review."""
+    """Parse receipt text (pasted or OCR) into candidate items.
+
+    Tolerant of OCR noise: junk prefixes, trailing symbols after prices,
+    department lines with stray words, quantity lines with leading noise.
+    """
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     items = []
     location, expiry_days = "Fridge", 7
     i = 0
     while i < len(lines):
-        line = lines[i]
+        line = re.sub(r"^[^A-Za-z0-9]+", "", lines[i]).strip()
         upper = line.upper()
-        if upper in _DEPARTMENTS:
-            location, expiry_days = _DEPARTMENTS[upper]
+        dept = next((d for d in _DEPARTMENTS
+                     if upper.startswith(d) and not re.search(r"\d+\.\d{2}", line)), None)
+        if dept:
+            location, expiry_days = _DEPARTMENTS[dept]
             i += 1
             continue
         if any(w in upper for w in _SKIP_WORDS):
             i += 1
             continue
-        m = re.match(r"^(.+?)\s+\$?(-?\d+\.\d{2})\s*([FT])?$", line)
+        m = re.search(r"^(.+?)\s+\$?(-?\d+\.\d{2})(?![0-9])", line)
         if not m:
             i += 1
             continue
-        name, price = m.group(1).strip(), float(m.group(2))
-        if price <= 0 or len(name) < 2 or not re.search(r"[A-Za-z]", name):
+        name, price = m.group(1).strip(" -—–_"), float(m.group(2))
+        if price <= 0 or len(name) < 2 or not re.search(r"[A-Za-z]{2}", name):
             i += 1
             continue
         qty, unit = 1.0, ""
         if i + 1 < len(lines):
-            qm = re.match(r"^(\d+(?:\.\d+)?)\s*@\s*\$?\d+\.\d{2}\s*(each|ea|lb|oz)?",
-                          lines[i + 1], re.IGNORECASE)
-            wm = re.match(r"^(\d+(?:\.\d+)?)\s*(lb|oz|kg|g)\s*@",
-                          lines[i + 1], re.IGNORECASE)
-            if qm:
+            qm = re.search(r"(\d+(?:\.\d+)?)\s*@\s*\$?\d+\.\d{2}\s*(each|ea|lb|oz)?",
+                           lines[i + 1], re.IGNORECASE)
+            wm = re.search(r"(\d+(?:\.\d+)?)\s*(lb|oz|kg|g)\s*@",
+                           lines[i + 1], re.IGNORECASE)
+            if qm and not re.search(r"[A-Za-z]{3,}.*\d+\.\d{2}", lines[i + 1]):
                 qty = float(qm.group(1))
                 unit = (qm.group(2) or "").lower()
                 if unit in ("each", "ea"):
@@ -1115,13 +1121,12 @@ def parse_receipt(text):
         name = re.sub(r"\[.*$", "", name).strip(" -")
         name = re.sub(r"\s+", " ", name).title()
         name = name.replace("W/O", "w/o").replace("Bf ", "BF ")
+        name = re.sub(r"\s+[A-Za-z]$", "", name)
         items.append({"name": name, "qty": qty, "unit": unit,
                       "location": location, "expiry_days": expiry_days,
                       "price": price})
         i += 1
     return items[:100]
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 

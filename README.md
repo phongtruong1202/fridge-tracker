@@ -126,3 +126,7 @@ v3.3 Inventory sub-tabs: Items (search + list, default) and Add
 (quick-add, manual form, receipt import). Edit jumps to Add; saving an
 edit or confirming a receipt returns to Items; normal adds stay on Add
 for unloading groceries.
+
+v3.4 OCR-tolerant receipt parser: junk prefixes, trailing symbols after
+prices, fuzzy department lines, noisy quantity lines; client-side
+grayscale+contrast preprocessing before OCR.
