@@ -9,6 +9,7 @@ import http.client
 import io
 import json
 import os
+import re
 import sqlite3
 import struct
 import tempfile
@@ -360,7 +361,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.31")
+        self.assertEqual(app.APP_VERSION, "5.32")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -564,6 +565,29 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         status, _, body = self.request("GET", "/api/bootstrap")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["settings"].get("last_backup"), "2026-12-28")
+
+    def test_v532_info_buttons_and_lightweight_css(self):
+        self.assertIn('<div id="info-tip" role="tooltip" aria-live="polite">', app.PAGE)
+        expected_tips = [
+            "scan", "photo", "barcode", "iconPhoto", "savePreset",
+            "quickAdd", "receipt", "cook", "genIcon", "need", "bought",
+        ]
+        for key in expected_tips:
+            self.assertIn(f"{key}:[", app.PAGE)
+            self.assertIn(f'data-tip="{key}"', app.PAGE)
+        # Ensure expand-head buttons do not nest <button> inside <button>.
+        for hid, tip in [("quick-head", "quickAdd"), ("receipt-head", "receipt"), ("cook-head", "cook")]:
+            idx = app.PAGE.index(f'id="{hid}"')
+            end_btn = app.PAGE.index("</button>", idx)
+            tip_idx = app.PAGE.index(f'data-tip="{tip}"', idx)
+            self.assertGreater(tip_idx, end_btn)
+        # Keep heavy CSS properties bounded (no new blur/shadow/keyframes/will-change/filter bloat).
+        style = app.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+        added_css = style.split(".tip-wrap{", 1)[1]
+        for tok in ("backdrop-filter", "box-shadow", "@keyframes", "will-change", "filter:"):
+            self.assertNotIn(tok, added_css)
+        heavy = len(re.findall(r"(?<!-)(?:backdrop-filter|box-shadow|@keyframes|will-change|filter:)", style))
+        self.assertLessEqual(heavy, 17)
 
 
 if __name__ == "__main__":

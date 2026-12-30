@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.31"
-APP_UPDATED = "2026-12-30 14:40 PST"
+APP_VERSION = "5.32"
+APP_UPDATED = "2026-12-30 15:00 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -338,7 +338,7 @@ PAGE = """<!doctype html>
   button.ghost{background:var(--soft);color:var(--accent);border:1px solid var(--accent)}
   button.danger{background:#e03131}
   .item{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
-  .actions{display:none;gap:8px;width:100%;justify-content:flex-end}
+  .actions{display:none;gap:12px 10px;width:100%;justify-content:flex-end;flex-wrap:wrap;align-items:center;padding-top:4px}
   .item.open .actions{display:flex}
   .item{cursor:pointer}
   .actions button{font-size:15px;padding:8px 14px}
@@ -457,7 +457,7 @@ PAGE = """<!doctype html>
   .field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px}
   .field label{font-size:12px;font-weight:600;color:var(--muted);padding-left:2px}
   .field input,.field select{width:100%;box-sizing:border-box}
-  #shoplist .actions{display:flex!important;width:auto;margin-left:auto;flex:0 0 auto}
+  #shoplist .actions{display:flex!important;width:auto;margin-left:auto;flex:0 0 auto;align-items:center;padding-top:0;gap:10px}
 
   :root{--soft:color-mix(in srgb,var(--accent) 12%,transparent);--accent-hi:var(--accent)}
   :root[data-theme="dark"]{--soft:color-mix(in srgb,var(--accent) 22%,transparent);--accent-hi:color-mix(in srgb,var(--accent) 45%,#ffffff)}
@@ -524,6 +524,29 @@ PAGE = """<!doctype html>
   .magnet-slot .ms-del{position:absolute;top:4px;right:4px;width:24px;height:24px;padding:0;
     border-radius:999px;background:rgba(15,23,42,.78);color:#fff;border:1px solid rgba(255,255,255,.35);
     font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .tip-wrap{position:relative;display:flex;flex:1;min-width:0}
+  .tip-wrap .photo-btn{width:100%}
+  .info-pair{position:relative;display:inline-flex;align-items:center;max-width:100%}
+  .chips .info-pair{margin-right:4px}
+  .chips.has-tips{margin-top:12px;gap:12px 10px}
+  .expand-row{display:flex;align-items:center;gap:6px}
+  .expand-row .expand-head{flex:1;width:auto}
+  .info-btn,.actions .info-btn{width:22px;height:22px;flex:0 0 22px;padding:0;border-radius:999px;
+    background:var(--input);color:var(--muted);border:1px solid var(--ghost-border);
+    font-size:12px;font-weight:700;font-style:italic;font-family:Georgia,serif;
+    display:inline-flex;align-items:center;justify-content:center;line-height:1;cursor:pointer}
+  .info-btn.on,.actions .info-btn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .tip-wrap .info-btn,.info-pair .info-btn{position:absolute;top:-8px;right:-6px;z-index:2}
+  #info-tip{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(92px + env(safe-area-inset-bottom));
+    z-index:55;background:#1e293b;color:#f8fafc;border:1px solid rgba(255,255,255,.18);
+    border-radius:14px;padding:12px 14px;display:none;gap:10px;align-items:flex-start;
+    width:min(360px,92vw);max-width:92vw}
+  #info-tip .it-body{flex:1;min-width:0}
+  #info-tip .it-title{font-weight:700;font-size:14px;margin-bottom:3px;color:#fff}
+  #info-tip .it-text{font-size:13px;line-height:1.4;color:#e2e8f0}
+  #info-tip .it-close{width:26px;height:26px;flex:0 0 26px;padding:0;border-radius:999px;
+    background:rgba(255,255,255,.14);color:#fff;border:0;font-size:13px;line-height:1;
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 </style></head><body>
 <div id="bg"></div><div id="dimmer"></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
@@ -547,10 +570,13 @@ PAGE = """<!doctype html>
   <div class="urgent-strip" id="urgent-strip"></div>
   <div id="sub-add" style="display:none">
   <div class="card">
-    <button class="expand-head" id="quick-head" aria-expanded="false"
-      aria-controls="quick-box" onclick="toggleQuick()">
-      <span>⚡ Quick-add</span><span class="chevron">▶</span>
-    </button>
+    <div class="expand-row">
+      <button class="expand-head" id="quick-head" aria-expanded="false"
+        aria-controls="quick-box" onclick="toggleQuick()">
+        <span>⚡ Quick-add</span><span class="chevron">▶</span>
+      </button>
+      <button type="button" class="info-btn" data-tip="quickAdd" aria-label="Info: Quick-add">i</button>
+    </div>
     <div id="quick-box" style="display:none;margin-top:10px">
       <div class="chips" id="presets" style="margin-top:0"></div>
     </div>
@@ -598,10 +624,10 @@ PAGE = """<!doctype html>
       <div class="date-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncExpiryState()" onchange="syncExpiryState()"><span class="date-ph">No expiry date</span></div></div>
       <button id="addbtn" onclick="add()" style="flex:0 0 auto;min-width:96px;height:46px">Add</button>
     </div>
-    <div class="row" style="margin-top:8px">
-      <button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button>
-      <button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button>
-      <button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button>
+    <div class="row" style="margin-top:12px">
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button><button type="button" class="info-btn" data-tip="scan" aria-label="Info: Scan item">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button><button type="button" class="info-btn" data-tip="photo" aria-label="Info: From photo">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button><button type="button" class="info-btn" data-tip="barcode" aria-label="Info: Barcode">i</button></div>
     </div>
     <div class="chips">
       <span>Expiry:</span>
@@ -611,9 +637,9 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
     </div>
-    <div class="chips">
-      <button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Click to add Icon photo</button>
-      <button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save as quick-add</button>
+    <div class="chips has-tips">
+      <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Click to add Icon photo</button><button type="button" class="info-btn" data-tip="iconPhoto" aria-label="Info: Click to add Icon photo">i</button></span>
+      <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save as quick-add</button><button type="button" class="info-btn" data-tip="savePreset" aria-label="Info: Save as quick-add">i</button></span>
       <input type="file" id="item-scan" accept="image/*" capture="environment"
         style="display:none" onchange="scanItem(this)">
       <input type="file" id="item-scan-file" accept="image/*"
@@ -626,10 +652,13 @@ PAGE = """<!doctype html>
     </div>
   </div>
   <div class="card">
-    <button class="expand-head" id="receipt-head" aria-expanded="false"
-      aria-controls="receipt-box" onclick="toggleReceipt()">
-      <span>🧾 Import receipt</span><span class="chevron">▶</span>
-    </button>
+    <div class="expand-row">
+      <button class="expand-head" id="receipt-head" aria-expanded="false"
+        aria-controls="receipt-box" onclick="toggleReceipt()">
+        <span>🧾 Import receipt</span><span class="chevron">▶</span>
+      </button>
+      <button type="button" class="info-btn" data-tip="receipt" aria-label="Info: Import receipt">i</button>
+    </div>
     <div id="receipt-box" style="display:none;margin-top:10px">
       <div class="row">
         <button onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt</button>
@@ -675,10 +704,13 @@ PAGE = """<!doctype html>
     </select>
   </div>
   <div class="card">
-    <button class="expand-head" id="cook-head" aria-expanded="false"
-      aria-controls="cook-box" onclick="toggleCook()">
-      <span>🍳 Cook from what we have</span><span class="chevron">▶</span>
-    </button>
+    <div class="expand-row">
+      <button class="expand-head" id="cook-head" aria-expanded="false"
+        aria-controls="cook-box" onclick="toggleCook()">
+        <span>🍳 Cook from what we have</span><span class="chevron">▶</span>
+      </button>
+      <button type="button" class="info-btn" data-tip="cook" aria-label="Info: Cook from what we have">i</button>
+    </div>
     <div id="cook-box" style="display:none;margin-top:10px">
       <div class="row">
         <select id="cuisine" aria-label="Cuisine">
@@ -837,10 +869,66 @@ PAGE = """<!doctype html>
   </div>
 </main>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
+<div id="info-tip" role="tooltip" aria-live="polite"><div class="it-body"><div class="it-title" id="info-tip-title"></div><div class="it-text" id="info-tip-text"></div></div><button type="button" class="it-close" onclick="hideInfo()" aria-label="Close">✕</button></div>
 <script>
 let items=[], presets=[], shopping=[], staples=[], editingId=null;
+const TIPS={
+  scan:['🔍 Scan item','Opens your camera. Take a clear photo of the front label or best-by date — AI reads the name, quantity, unit, and expiry, and uses it as the item’s icon.'],
+  photo:['🖼️ From photo','Pick an existing photo from your library — AI reads the label or expiry date and uses the photo as the item’s icon.'],
+  barcode:['🏷️ Barcode','Opens your camera. Snap a sharp, close-up photo of the barcode to look up the product name and size on Open Food Facts.'],
+  iconPhoto:['📷 Click to add Icon photo','Attach a custom thumbnail photo from your phone for this item without running AI label scanning.'],
+  savePreset:['★ Save as quick-add','Saves the current name, quantity, unit, location, and expiry days as a one-tap chip under ⚡ Quick-add.'],
+  quickAdd:['⚡ Quick-add','One-tap shortcuts for groceries you buy often. Tap a chip to fill the form, or × to delete it.'],
+  receipt:['🧾 Import receipt','Scan a receipt photo or paste text to import multiple items at once. You can review and edit every line before adding.'],
+  cook:['🍳 Cook from what we have','Suggests meal ideas using your current inventory, prioritizing items expiring soon.'],
+  genIcon:['🎨 Icon','Generates a clean AI flat icon for this item (cached and reused across matching items; counts toward the daily AI cap).'],
+  need:['Need','Adds 1 of this item to your Shopping list without removing it from inventory.'],
+  bought:['Bought ✓','Moves this item from Shopping into Inventory using its usual location, unit, and estimated expiry.']
+};
+let infoKey=null, infoPinned=false, infoBtn=null;
+function showInfo(key, pin, btn){
+  const t=TIPS[key]; if(!t) return;
+  const box=document.getElementById('info-tip'); if(!box) return;
+  if(infoBtn && infoBtn!==btn) infoBtn.classList.remove('on');
+  infoKey=key; infoPinned=Boolean(pin); infoBtn=btn||null;
+  if(infoBtn) infoBtn.classList.add('on');
+  const toast=document.getElementById('toast');
+  if(toast) toast.style.display='none';
+  document.getElementById('info-tip-title').textContent=t[0];
+  document.getElementById('info-tip-text').textContent=t[1];
+  box.style.display='flex';
+}
+function hideInfo(){
+  const box=document.getElementById('info-tip');
+  if(box) box.style.display='none';
+  if(infoBtn){ infoBtn.classList.remove('on'); infoBtn=null; }
+  infoKey=null; infoPinned=false;
+}
+document.addEventListener('click',e=>{
+  const btn=e.target.closest('.info-btn[data-tip]');
+  if(btn){
+    e.preventDefault(); e.stopPropagation();
+    const k=btn.dataset.tip;
+    if(infoPinned && infoKey===k && infoBtn===btn) hideInfo();
+    else showInfo(k, true, btn);
+    return;
+  }
+  if(infoKey && !e.target.closest('#info-tip')) hideInfo();
+},true);
+document.addEventListener('pointerover',e=>{
+  if(e.pointerType!=='mouse' || infoPinned) return;
+  const btn=e.target.closest('.info-btn[data-tip]');
+  if(btn) showInfo(btn.dataset.tip, false, btn);
+});
+document.addEventListener('pointerout',e=>{
+  if(e.pointerType!=='mouse' || infoPinned) return;
+  const btn=e.target.closest('.info-btn[data-tip]');
+  if(btn && (!e.relatedTarget || !btn.contains(e.relatedTarget))) hideInfo();
+});
+document.addEventListener('keydown',e=>{ if(e.key==='Escape' && infoKey) hideInfo(); });
 function showSub(k){ show(k==='add'?'add':'inv'); }
 function show(v){
+  hideInfo();
   const view=(v==='add')?'inv':v;
   for(const k of ['inv','shop','set']){
     document.getElementById('view-'+k).style.display=view===k?'':'none';
@@ -1036,7 +1124,7 @@ function renderShop(){
     shopping.filter(i=>(i.section||'Other')===sec).map(i=>`
     <div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
     <div class="meta">need ${i.qty}${i.unit?' '+esc(i.unit):''}</div></div>
-    <div class="actions"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button>
+    <div class="actions"><span class="info-pair"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button><button type="button" class="info-btn" data-tip="bought" aria-label="Info: Bought">i</button></span>
     <button class="danger" onclick="delShop(${i.id})">✕</button></div></div>`).join('')
   ).join('');
 }
@@ -1085,6 +1173,7 @@ async function refreshPage(btn){
   btn.disabled=true;
   await loadAll();
   btn.disabled=false;
+  hideInfo();
   const t=document.getElementById('toast');
   document.getElementById('toast-undo').style.display='none';
   document.getElementById('toast-text').textContent=
@@ -1357,8 +1446,8 @@ function render(){
       </div>
       <div class="actions">
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
-        <button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button>
-        <button class="need" onclick="need(${i.id})">Need</button>
+        <span class="info-pair"><button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
+        <span class="info-pair"><button class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
         <button class="danger" onclick="used(${i.id})">Used up</button>
         ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
       </div>
@@ -1460,6 +1549,7 @@ async function add(){
     ') to '+payload.location);
 }
 function showToast(msg){
+  hideInfo();
   document.getElementById('toast-undo').style.display='none';
   document.getElementById('toast-text').textContent=msg;
   const t=document.getElementById('toast'); t.style.display='flex';
@@ -1482,6 +1572,7 @@ async function bump(id,delta){
 }
 let undoItem=null, undoTimer=null;
 function showUndo(item){
+  hideInfo();
   undoItem=item;
   document.getElementById('toast-text').textContent=item.name+' removed.';
   document.getElementById('toast-undo').style.display='';
