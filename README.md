@@ -134,3 +134,6 @@ grayscale+contrast preprocessing before OCR.
 v3.5 comma-decimal OCR prices ($11,965), gentler grayscale preprocessing
 at higher resolution, tesseract OEM1 config, raw OCR text collapsed
 behind its own expandable so header noise stays out of sight.
+
+v3.6 item icons: auto emoji by name keywords, optional per-item photo
+(256px thumbnail, cached, auth-only) via Photo button in add/edit form.

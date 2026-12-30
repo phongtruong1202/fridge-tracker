@@ -7,3 +7,4 @@ background.webp
 *.bak
 __pycache__/
 vapid_private.pem
+item-*.jpg

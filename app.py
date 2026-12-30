@@ -133,6 +133,9 @@ def db():
             added TEXT NOT NULL DEFAULT ''
         )"""
     )
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(items)")]
+    if "photo" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN photo INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS presets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,6 +270,9 @@ PAGE = """<!doctype html>
     background:none;border:none;font-size:17px;font-weight:600;padding:4px 2px;cursor:pointer;color:inherit}
   .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:#64748b}
   .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
+  .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
+  .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
+    align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
 </style></head><body>
 <div id="dimmer"></div>
 <header><h1>🧊 Fridge Tracker</h1></header>
@@ -326,6 +332,9 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
       <button type="button" class="chip" onclick="savePreset()">★ Save as quick-add</button>
+      <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Photo</button>
+      <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
+      <span id="photo-state" style="font-size:13px;color:#64748b"></span>
       <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
     </div>
   </div>
@@ -596,6 +605,32 @@ function expiryHtml(d){ const n=daysLeft(d); if(n===null) return '';
   if(n<=3) return ' · <span class="soon">expires in '+n+'d</span>';
   return ' · expires '+esc(d); }
 function esc(s){ const e=document.createElement('div'); e.textContent=s; return e.innerHTML; }
+const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗'],[/beef|steak/,'🥩'],
+[/pork|bacon|ham/,'🥓'],[/fish|salmon|tuna|shrimp/,'🐟'],[/rice/,'🍚'],[/bread|loaf|bun/,'🍞'],
+[/tofu/,'⬜'],[/yogurt/,'🍦'],[/dumpling|gyoza/,'🥟'],[/noodle|ramen|pasta/,'🍜'],
+[/apple/,'🍎'],[/banana/,'🍌'],[/orange|lemon|lime/,'🍊'],[/berry|berries/,'🫐'],
+[/coconut/,'🥥'],[/avocado/,'🥑'],[/tomato/,'🍅'],[/carrot/,'🥕'],[/potato/,'🥔'],
+[/onion|garlic/,'🧅'],[/spinach|lettuce|kale|greens/,'🥬'],[/mushroom/,'🍄'],
+[/butter/,'🧈'],[/juice/,'🧃'],[/coffee/,'☕'],[/tea/,'🍵'],[/beer/,'🍺'],[/wine/,'🍷'],
+[/cake|cookie|chocolate/,'🍰'],[/ice cream/,'🍨'],[/soup/,'🍲'],[/sauce|ketchup/,'🥫']];
+function itemIcon(i){
+  if(i.photo) return `<img class="thumb" loading="lazy" src="/item-photo/${i.id}?v=${i.photo}" alt="">`;
+  const n=i.name.toLowerCase();
+  const hit=EMOJI.find(([re])=>re.test(n));
+  return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
+}
+let pendingPhoto=null;
+async function pickPhoto(input){
+  const file=input.files[0]; if(!file) return;
+  const img=await createImageBitmap(file);
+  const scale=Math.min(1,256/Math.max(img.width,img.height));
+  const c=document.createElement('canvas');
+  c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
+  c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+  pendingPhoto=c.toDataURL('image/jpeg',0.85).split(',')[1];
+  document.getElementById('photo-state').textContent='photo ready ✓';
+  input.value='';
+}
 function render(){
   const q=document.getElementById('search').value.toLowerCase();
   const shown=items.filter(i=>i.name.toLowerCase().includes(q));
@@ -603,6 +638,7 @@ function render(){
   if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Tap ＋ Add to add your first item.</div>'; return; }
   el.innerHTML=shown.map(i=>`
     <div class="item">
+      ${itemIcon(i)}
       <div class="grow"><div class="name">${esc(i.name)}</div>
       <div class="meta">${esc(i.location)}${expiryHtml(i.expiry)}</div></div>
       <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
@@ -646,15 +682,25 @@ async function add(){
       unit:document.getElementById('unit').value.trim(),
       location:document.getElementById('location').value,
       expiry:document.getElementById('expiry').value};
+  let itemId=editingId;
   if(editingId){
     await fetch('/api/items/'+editingId,{method:'PATCH',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)});
     cancelEdit();
     showSub('items');
   } else {
-    await fetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await fetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)});
+    const d=await r.json().catch(()=>({}));
+    itemId=d.id;
   }
+  if(pendingPhoto&&itemId){
+    await fetch('/api/items/'+itemId+'/photo',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({image:pendingPhoto})});
+  }
+  pendingPhoto=null;
+  document.getElementById('photo-state').textContent='';
   document.getElementById('name').value='';
   document.getElementById('qty').value='1';
   setUnit('');
@@ -1254,6 +1300,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"key": pub})
             except ImportError:
                 self._json({"error": "Install python3-cryptography on the Pi first."}, 501)
+        elif path.startswith("/item-photo/"):
+            try:
+                item_id = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._json({"error": "not found"}, 404)
+            fpath = os.path.join(HERE, f"item-{item_id}.jpg")
+            if not os.path.exists(fpath):
+                return self._json({"error": "not found"}, 404)
+            with open(fpath, "rb") as f:
+                data = f.read()
+            etag = '"%x-%x"' % (len(data), int(os.path.getmtime(fpath)))
+            if self.headers.get("If-None-Match") == etag:
+                return self._send(304, "image/jpeg", b"", {"ETag": etag})
+            return self._send(200, "image/jpeg", data,
+                              {"ETag": etag, "Cache-Control": "private, max-age=86400"})
         elif path == "/api/bootstrap":
             with db() as conn:
                 items = [dict(r) for r in conn.execute(
@@ -1338,6 +1399,32 @@ class Handler(BaseHTTPRequestHandler):
             return self._do_login()
         if not self._authed():
             return self._json({"error": "login required"}, 401)
+        if path.startswith("/api/items/") and path.endswith("/photo"):
+            try:
+                item_id = int(path.split("/")[3])
+            except (ValueError, IndexError):
+                return self._json({"error": "not found"}, 404)
+            d = self._body_big(cap=2_000_000)
+            if d is None:
+                return self._json({"error": "image too large"}, 413)
+            try:
+                img = base64.b64decode(str(d.get("image") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "invalid image"}, 400)
+            if not img.startswith(b"\xff\xd8"):
+                return self._json({"error": "JPEG only"}, 400)
+            with db() as conn:
+                row = conn.execute("SELECT id FROM items WHERE id=?", (item_id,)).fetchone()
+                if not row:
+                    return self._json({"error": "not found"}, 404)
+                fpath = os.path.join(HERE, f"item-{item_id}.jpg")
+                with open(fpath + ".tmp", "wb") as f:
+                    f.write(img)
+                os.replace(fpath + ".tmp", fpath)
+                conn.execute("UPDATE items SET photo=? WHERE id=?",
+                             (int(time.time()), item_id))
+                conn.commit()
+            return self._json({"ok": True})
         if path == "/api/receipt/photo":
             if not shutil.which("tesseract"):
                 return self._json(
