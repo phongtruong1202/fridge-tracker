@@ -3,8 +3,10 @@
 Run from this folder with: python3 -m unittest -v test_app.py
 The tests use a temporary database and never modify a real fridge.db.
 """
+import base64
 import importlib.util
 import http.client
+import io
 import json
 import os
 import sqlite3
@@ -58,6 +60,13 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         backup_dir = Path(app.BACKUP_DIR)
         if backup_dir.exists():
             for path in backup_dir.iterdir():
+                if path.is_file():
+                    path.unlink()
+        for path in self.root.glob("item-*.jpg"):
+            path.unlink()
+        thumbs_dir = self.root / "thumbs"
+        if thumbs_dir.exists():
+            for path in thumbs_dir.iterdir():
                 if path.is_file():
                     path.unlink()
 
@@ -212,6 +221,103 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         orphan.write_bytes(b"\xff\xd8\xff")
         status, _, _ = self.request("GET", "/item-photo/987654")
         self.assertEqual(status, 404)
+
+    def test_item_photo_small_served_directly_without_thumb(self):
+        with app.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO items(name,qty,unit,location,expiry,added,kind,photo) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("Milk", 1, "L", "Fridge", "", app._today().isoformat(), "raw", 1))
+            item_id = cur.lastrowid
+            conn.commit()
+        payload = b"\xff\xd8\xff\xe0small-photo\xff\xd9"
+        (self.root / f"item-{item_id}.jpg").write_bytes(payload)
+        status, _, body = self.request("GET", f"/item-photo/{item_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, payload)
+        self.assertFalse((self.root / "thumbs" / f"item-{item_id}.jpg").exists())
+
+    def test_item_photo_large_thumbnail_and_fallback(self):
+        with app.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO items(name,qty,unit,location,expiry,added,kind,photo) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("Apples", 4, "pcs", "Fridge", "", app._today().isoformat(), "raw", 1))
+            item_id = cur.lastrowid
+            conn.commit()
+        orig = self.root / f"item-{item_id}.jpg"
+        # Unreadable >60 KB payload must fall back cleanly with no leftover temp files.
+        fallback_bytes = b"\xff\xd8\xff\xe0" + (b"\x00" * 70000)
+        orig.write_bytes(fallback_bytes)
+        status, _, body = self.request("GET", f"/item-photo/{item_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, fallback_bytes)
+        thumbs_dir = self.root / "thumbs"
+        if thumbs_dir.exists():
+            self.assertEqual(list(thumbs_dir.glob("*.tmp*")), [])
+
+        # When Pillow is installed, verify 128px JPEG thumbnailing, white alpha bg, and ETag 304.
+        try:
+            from PIL import Image as PILImage
+        except ImportError:
+            return
+        raw = bytearray(os.urandom(256 * 256 * 4))
+        for y in range(24):
+            for x in range(24):
+                off = (y * 256 + x) * 4
+                raw[off:off + 4] = b"\x00\x00\x00\x00"
+        buf = io.BytesIO()
+        PILImage.frombytes("RGBA", (256, 256), bytes(raw)).save(buf, "PNG")
+        png_bytes = buf.getvalue()
+        self.assertGreater(len(png_bytes), 60000)
+        orig.write_bytes(png_bytes)
+
+        status, headers, body = self.request("GET", f"/item-photo/{item_id}")
+        self.assertEqual(status, 200)
+        thumb = thumbs_dir / f"item-{item_id}.jpg"
+        self.assertTrue(thumb.exists())
+        self.assertEqual(body, thumb.read_bytes())
+        self.assertEqual(list(thumbs_dir.glob("*.tmp*")), [])
+        with PILImage.open(io.BytesIO(body)) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertLessEqual(max(im.size), 128)
+            self.assertGreater(min(im.getpixel((1, 1))), 230)
+        etag = headers.get("ETag") or headers.get("etag")
+        self.assertTrue(etag)
+        status304, _, body304 = self.request(
+            "GET", f"/item-photo/{item_id}", headers={"If-None-Match": etag})
+        self.assertEqual(status304, 304)
+        self.assertEqual(body304, b"")
+
+    def test_item_photo_upload_and_delete_invalidate_thumb(self):
+        with app.db() as conn:
+            cur = conn.execute(
+                "INSERT INTO items(name,qty,unit,location,expiry,added,kind,photo) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("Juice", 1, "bottle", "Fridge", "", app._today().isoformat(), "raw", 1))
+            item_id = cur.lastrowid
+            conn.commit()
+        thumbs_dir = self.root / "thumbs"
+        thumbs_dir.mkdir(exist_ok=True)
+        thumb = thumbs_dir / f"item-{item_id}.jpg"
+        thumb.write_bytes(b"stale-thumb")
+        new_jpeg = (b"\xff\xd8\xff\xc0" + struct.pack(">H", 17) + b"\x08" +
+                    struct.pack(">HH", 100, 100) + b"\x03" + b"\x01\x11\x00" * 3 + b"\xff\xd9")
+        status, _, body = self.request(
+            "POST", f"/api/items/{item_id}/photo",
+            {"image": base64.b64encode(new_jpeg).decode("ascii")})
+        self.assertEqual(status, 200, body)
+        self.assertFalse(thumb.exists())
+        status, _, served = self.request("GET", f"/item-photo/{item_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(served, new_jpeg)
+
+        # Deleting the item removes both the photo and any cached thumbnail.
+        thumb.write_bytes(b"cached-thumb")
+        status, _, _ = self.request("DELETE", f"/api/items/{item_id}")
+        self.assertEqual(status, 200)
+        self.assertFalse((self.root / f"item-{item_id}.jpg").exists())
+        self.assertFalse(thumb.exists())
 
     def test_service_worker_caches_app_shell_and_bootstrap(self):
         script = app.SERVICE_WORKER.decode("utf-8")

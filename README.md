@@ -73,8 +73,10 @@ avoid waste with expiry tracking, and know what to cook with.
 Requirements on the Pi:
 
 ```bash
-sudo apt install -y python3-cryptography tesseract-ocr zbar-tools
+sudo apt install -y python3-cryptography python3-pil tesseract-ocr zbar-tools
 ```
+
+(`python3-pil` is optional — enables 128px cached item thumbnails and resized AI icons.)
 
 1. Copy `app.py` and `fridge-tracker.service` to `~/fridge-tracker/`
    (edit the user/paths in the service file if yours differ).

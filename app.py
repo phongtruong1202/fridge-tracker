@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.28"
-APP_UPDATED = "2026-12-30 00:40 PST"
+APP_VERSION = "5.29"
+APP_UPDATED = "2026-12-30 13:00 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -1836,6 +1836,58 @@ def _door_path():
             return path
     return None
 
+
+def _thumb_path(item_id):
+    return os.path.join(HERE, "thumbs", f"item-{item_id}.jpg")
+
+
+def _remove_thumb(item_id):
+    try:
+        os.remove(_thumb_path(item_id))
+    except OSError:
+        pass
+
+
+def _make_item_thumb(fpath, item_id):
+    """Return path to a cached 128px JPEG thumbnail for large item photos, or fpath."""
+    thumb = _thumb_path(item_id)
+    try:
+        src_stat = os.stat(fpath)
+    except OSError:
+        return fpath
+    try:
+        if os.stat(thumb).st_mtime_ns >= src_stat.st_mtime_ns:
+            return thumb
+    except OSError:
+        pass
+    if src_stat.st_size <= 60000:
+        return fpath
+    tmp = thumb + f".tmp{os.getpid()}-{threading.get_ident()}"
+    try:
+        from PIL import Image as _Image, ImageOps as _ImageOps
+        os.makedirs(os.path.dirname(thumb), exist_ok=True)
+        with _Image.open(fpath) as _orig:
+            _im = _ImageOps.exif_transpose(_orig)
+            if _im.mode in ("RGBA", "LA") or (
+                _im.mode == "P" and "transparency" in _im.info
+            ):
+                _rgba = _im.convert("RGBA")
+                _bg = _Image.new("RGB", _rgba.size, (255, 255, 255))
+                _bg.paste(_rgba, mask=_rgba.split()[3])
+                _im = _bg
+            elif _im.mode != "RGB":
+                _im = _im.convert("RGB")
+            _im.thumbnail((128, 128))
+            _im.save(tmp, "JPEG", quality=82)
+        os.replace(tmp, thumb)
+        return thumb
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return fpath
+
 def _b64u_dec(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
@@ -2511,6 +2563,7 @@ def _icon_work(item_id, name, force=False):
                 os.remove(tmp)
                 return
             os.replace(tmp, dest)
+            _remove_thumb(item_id)
             conn.execute("UPDATE items SET photo=? WHERE id=?",
                          (int(time.time()), item_id))
             conn.commit()
@@ -3082,12 +3135,24 @@ class Handler(BaseHTTPRequestHandler):
                                    (item_id,)).fetchone()
             if not row or not row[0]:
                 return self._json({"error": "not found"}, 404)
-            fpath = os.path.join(HERE, f"item-{item_id}.jpg")
-            if not os.path.exists(fpath):
+            orig_fpath = os.path.join(HERE, f"item-{item_id}.jpg")
+            if not os.path.exists(orig_fpath):
                 return self._json({"error": "not found"}, 404)
-            with open(fpath, "rb") as f:
-                data = f.read()
-            etag = '"%x-%x"' % (len(data), os.stat(fpath).st_mtime_ns)
+            fpath = _make_item_thumb(orig_fpath, item_id)
+            try:
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                st_ns = os.stat(fpath).st_mtime_ns
+            except FileNotFoundError:
+                if fpath == orig_fpath:
+                    return self._json({"error": "not found"}, 404)
+                try:
+                    with open(orig_fpath, "rb") as f:
+                        data = f.read()
+                    st_ns = os.stat(orig_fpath).st_mtime_ns
+                except FileNotFoundError:
+                    return self._json({"error": "not found"}, 404)
+            etag = '"%x-%x"' % (len(data), st_ns)
             if self.headers.get("If-None-Match") == etag:
                 return self._send(304, "image/jpeg", b"", {"ETag": etag})
             return self._send(200, "image/jpeg", data,
@@ -3301,6 +3366,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(tmp, "wb") as f:
                     f.write(img)
                 os.replace(tmp, fpath)
+                _remove_thumb(item_id)
                 conn.execute("UPDATE items SET photo=? WHERE id=?",
                              (int(time.time()), item_id))
                 conn.commit()
@@ -3899,6 +3965,7 @@ class Handler(BaseHTTPRequestHandler):
                 os.remove(os.path.join(HERE, f"item-{int(parts[2])}.jpg"))
             except OSError:
                 pass
+            _remove_thumb(int(parts[2]))
         _check_staples()
         self._json({"ok": True})
 
