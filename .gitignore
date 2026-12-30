@@ -8,3 +8,4 @@ background.webp
 __pycache__/
 vapid_private.pem
 item-*.jpg
+gemini_key.txt

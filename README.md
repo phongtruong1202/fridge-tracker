@@ -148,3 +148,10 @@ qty-to-zero delete prompt, receipt name cleanup toward the food itself
 v3.9 consumption history: deleted items logged (name/qty/unit/location/
 expiry/added/removed/reason/wasted flag), Settings > Consumption history
 with totals, waste count, most-used, recent list.
+
+v4.0 scan item label (camera or photo library): OCR guesses name/qty/
+unit/best-by expiry, prefills the add form for user confirmation.
+
+v4.1 Gemini free-tier AI scanning (receipt + item label), Tesseract
+fallback. Key in gemini_key.txt beside app.py (chmod 600) or
+GEMINI_API_KEY env; model override GEMINI_MODEL. Key never in repo.

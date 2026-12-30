@@ -29,7 +29,7 @@ import re
 import os
 import time
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -353,7 +353,13 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
       <button type="button" class="chip" onclick="savePreset()">★ Save as quick-add</button>
-      <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Photo</button>
+      <button type="button" class="chip" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button>
+      <input type="file" id="item-scan" accept="image/*" capture="environment"
+        style="display:none" onchange="scanItem(this)">
+      <button type="button" class="chip" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button>
+      <input type="file" id="item-scan-file" accept="image/*"
+        style="display:none" onchange="scanItem(this)">
+      <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button>
       <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
       <span id="photo-state" style="font-size:13px;color:#64748b"></span>
       <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
@@ -654,6 +660,30 @@ function itemIcon(i){
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
 }
 let pendingPhoto=null;
+async function scanItem(input){
+  const file=input.files[0]; if(!file) return;
+  const st=document.getElementById('photo-state');
+  st.textContent='reading label…';
+  try{
+    const img=await createImageBitmap(file);
+    const scale=Math.min(1.5,2000/Math.max(img.width,img.height));
+    const c=document.createElement('canvas');
+    c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
+    const ctx=c.getContext('2d'); ctx.filter='grayscale(1)';
+    ctx.drawImage(img,0,0,c.width,c.height);
+    const r=await fetch('/api/item-scan',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
+    const d=await r.json();
+    if(!r.ok){st.textContent=d.error||'scan failed';return;}
+    if(d.name) document.getElementById('name').value=d.name;
+    if(d.qty) document.getElementById('qty').value=d.qty;
+    if(d.unit) setUnit(d.unit);
+    if(d.expiry) document.getElementById('expiry').value=d.expiry;
+    st.textContent='check the fields, then tap Add ✓';
+  }catch(e){st.textContent='scan failed: '+e.message;}
+  input.value='';
+}
 async function pickPhoto(input){
   const file=input.files[0]; if(!file) return;
   const img=await createImageBitmap(file);
@@ -1286,6 +1316,147 @@ def parse_receipt(text):
                       "price": price})
         i += 1
     return items[:100]
+
+def parse_item_label(text):
+    """Guess name/qty/unit/expiry from OCR of a product label."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    qty, unit, expiry = None, "", ""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(ct|count|pack|pcs|pieces)\b", text, re.I)
+    if m:
+        qty, unit = float(m.group(1)), "Pcs"
+    else:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ml|l|gallon)\b", text, re.I)
+        if m:
+            qty = float(m.group(1))
+            unit = {"l": "L"}.get(m.group(2).lower(), m.group(2).lower())
+    m = re.search(r"(?:best by|use by|exp(?:ires)?|sell by)[:\s]*"
+                  r"(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", text, re.I)
+    if m:
+        mo, dy, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if yr < 100:
+            yr += 2000
+        try:
+            expiry = date(yr, mo, dy).isoformat()
+        except ValueError:
+            expiry = ""
+    candidates = []
+    for ln in lines:
+        clean = re.sub(r"[^A-Za-z0-9 /&'-]", " ", ln).strip()
+        letters = sum(c.isalpha() for c in clean)
+        if letters >= 4 and not re.search(
+                r"nutrition|ingredients|keep refrigerated|net wt|best by|use by|"
+                r"distributed|www\.|barcode|calories", clean, re.I):
+            candidates.append(clean)
+    name = ""
+    for cand in candidates:
+        cleaned = _clean_receipt_name(cand)
+        if cleaned and cleaned.lower() in " ".join(_KNOWN_FOODS):
+            name = cleaned
+            break
+    if not name and candidates:
+        name = _clean_receipt_name(max(candidates, key=len))
+    return {"name": name, "qty": qty, "unit": unit, "expiry": expiry,
+            "text": text}
+
+
+
+LOCATIONS = ("Fridge", "Freezer", "Pantry", "Door")
+GEMINI_KEY_FILE = os.path.join(HERE, "gemini_key.txt")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+
+def _gemini_key():
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(GEMINI_KEY_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _gemini_json(img, prompt):
+    """Send image+prompt to Gemini, return parsed JSON dict or None.
+    Any failure returns None so callers fall back to local OCR."""
+    key = _gemini_key()
+    if not key:
+        return None
+    mime = "image/png" if img.startswith(b"\x89PNG") else "image/jpeg"
+    payload = json.dumps({
+        "contents": [{"parts": [
+            {"text": prompt},
+            {"inline_data": {"mime_type": mime,
+                             "data": base64.b64encode(img).decode()}},
+        ]}],
+        "generationConfig": {"responseMimeType": "application/json",
+                             "temperature": 0},
+    }).encode()
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent",
+        data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read(1_000_000))
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        out = json.loads(text)
+        return out if isinstance(out, dict) else None
+    except Exception:
+        return None
+
+
+RECEIPT_AI_PROMPT = (
+    "This is a grocery receipt photo. Extract only food/grocery items "
+    "(skip bags, coupons, subtotal, tax, total, payment lines). Reply with "
+    'JSON only: {"items":[{"name":"clean short name","qty":1,"unit":"Pcs",'
+    '"location":"Fridge, Freezer, Pantry, or Door","expiry_days":7,"price":0.0}]}. '
+    "unit one of Pcs,lb,oz,kg,g,ml,L,gallon,pack,bag,box,bottle,can,jar,"
+    "carton,tray,tub,loaf,bunch,dozen. expiry_days is your estimate of "
+    "typical shelf life. If no items, return {\"items\":[]}.")
+
+ITEM_AI_PROMPT = (
+    "This is a grocery product photo or label. Identify the product. Reply "
+    'with JSON only: {"name":"clean short name","qty":1,"unit":"Pcs",'
+    '"expiry":"YYYY-MM-DD or empty if no best-by date visible"}. unit one '
+    "of Pcs,lb,oz,kg,g,ml,L,gallon,pack,bag,box,bottle,can,jar,carton,"
+    "tray,tub,loaf,bunch,dozen.")
+
+
+def _ai_receipt_candidates(img):
+    out = _gemini_json(img, RECEIPT_AI_PROMPT)
+    if not out or not isinstance(out.get("items"), list):
+        return None
+    cands = []
+    for it in out["items"][:100]:
+        if not isinstance(it, dict) or not str(it.get("name") or "").strip():
+            continue
+        try:
+            qty = float(it.get("qty") or 1)
+        except (TypeError, ValueError):
+            qty = 1.0
+        if not math.isfinite(qty) or qty <= 0 or qty > 100000:
+            qty = 1.0
+        try:
+            days = int(it.get("expiry_days") or 0)
+        except (TypeError, ValueError):
+            days = 0
+        days = max(0, min(days, 3650))
+        loc = it.get("location") if it.get("location") in LOCATIONS else "Fridge"
+        try:
+            price = float(it.get("price") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        cands.append({
+            "name": str(it["name"]).strip()[:100], "qty": qty,
+            "unit": str(it.get("unit") or "")[:20], "location": loc,
+            "expiry": (date.today() + timedelta(days=days)).isoformat() if days else "",
+            "price": price if math.isfinite(price) else 0.0,
+        })
+    return cands or None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1538,10 +1709,44 @@ class Handler(BaseHTTPRequestHandler):
                              (int(time.time()), item_id))
                 conn.commit()
             return self._json({"ok": True})
-        if path == "/api/receipt/photo":
+        if path == "/api/item-scan":
+            d0 = self._body_big()
+            if d0 is None:
+                return self._json({"error": "image too large"}, 413)
+            try:
+                img0 = base64.b64decode(str(d0.get("image") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "invalid image"}, 400)
+            if not (img0.startswith(b"\xff\xd8") or img0.startswith(b"\x89PNG")):
+                return self._json({"error": "JPEG or PNG only"}, 400)
+            ai_out = _gemini_json(img0, ITEM_AI_PROMPT)
+            if ai_out and str(ai_out.get("name") or "").strip():
+                expiry = str(ai_out.get("expiry") or "")
+                try:
+                    date.fromisoformat(expiry)
+                except ValueError:
+                    expiry = ""
+                try:
+                    qty = float(ai_out.get("qty") or 1)
+                except (TypeError, ValueError):
+                    qty = 1.0
+                return self._json({
+                    "name": str(ai_out["name"]).strip()[:100],
+                    "qty": qty if math.isfinite(qty) and 0 < qty <= 100000 else 1,
+                    "unit": str(ai_out.get("unit") or "")[:20],
+                    "expiry": expiry, "source": "ai"})
             if not shutil.which("tesseract"):
                 return self._json(
                     {"error": "OCR not installed on the Pi: sudo apt install -y tesseract-ocr"}, 501)
+            try:
+                proc = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6",
+                     "-c", "preserve_interword_spaces=1"],
+                    input=img0, capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return self._json({"error": "OCR timed out"}, 504)
+            return self._json(parse_item_label(proc.stdout.decode("utf-8", "replace")))
+        if path == "/api/receipt/photo":
             d = self._body_big()
             if d is None:
                 return self._json({"error": "image too large"}, 413)
@@ -1551,6 +1756,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "invalid image"}, 400)
             if not (img.startswith(b"\xff\xd8") or img.startswith(b"\x89PNG")):
                 return self._json({"error": "JPEG or PNG only"}, 400)
+            ai_cands = _ai_receipt_candidates(img)
+            if ai_cands:
+                with db() as conn:
+                    learned = {r["original"].lower(): r["display"] for r in
+                               conn.execute("SELECT * FROM learned_names")}
+                for it in ai_cands:
+                    it["name"] = learned.get(it["name"].lower(), it["name"])
+                return self._json({"items": ai_cands, "text": "", "source": "ai"})
+            if not shutil.which("tesseract"):
+                return self._json(
+                    {"error": "No AI key and OCR not installed: sudo apt install -y tesseract-ocr"}, 501)
             try:
                 proc = subprocess.run(
                     ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6",
