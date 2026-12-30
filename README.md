@@ -130,3 +130,7 @@ for unloading groceries.
 v3.4 OCR-tolerant receipt parser: junk prefixes, trailing symbols after
 prices, fuzzy department lines, noisy quantity lines; client-side
 grayscale+contrast preprocessing before OCR.
+
+v3.5 comma-decimal OCR prices ($11,965), gentler grayscale preprocessing
+at higher resolution, tesseract OEM1 config, raw OCR text collapsed
+behind its own expandable so header noise stays out of sight.

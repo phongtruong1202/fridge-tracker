@@ -343,10 +343,16 @@ PAGE = """<!doctype html>
       <p id="receipt-status" style="color:#64748b;font-size:14px;margin:8px 0">
         Point the camera at the receipt — the Pi reads it. Or paste text below.
         Review every line before adding; expiry is a suggestion.</p>
+      <button class="expand-head" id="ocr-head" aria-expanded="false"
+        aria-controls="ocr-box" onclick="toggleOcr()" style="font-size:15px">
+        <span>Raw OCR text</span><span class="chevron">▶</span>
+      </button>
+      <div id="ocr-box" style="display:none">
       <textarea id="receipt-text" rows="6" style="width:100%;box-sizing:border-box;font-size:15px;padding:10px;border-radius:10px;border:1px solid #cbd5e1"
         placeholder="Paste receipt text here…"></textarea>
       <div class="row" style="margin-top:8px">
         <button onclick="parseReceipt()">Parse</button>
+      </div>
       </div>
       <div id="receipt-review"></div>
     </div>
@@ -742,6 +748,12 @@ function autoParseName(){
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
 }
 let receiptItems=[];
+function toggleOcr(){
+  const b=document.getElementById('ocr-box');
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  document.getElementById('ocr-head').setAttribute('aria-expanded',open);
+}
 function toggleReceipt(){
   const b=document.getElementById('receipt-box');
   const open=b.style.display==='none';
@@ -754,11 +766,11 @@ async function scanReceipt(input){
   st.textContent='Reading receipt… (a few seconds on the Pi)';
   try{
     const img=await createImageBitmap(file);
-    const scale=Math.min(1,2000/Math.max(img.width,img.height));
+    const scale=Math.min(1.5,2400/Math.max(img.width,img.height));
     const c=document.createElement('canvas');
     c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
-    const ctx=c.getContext('2d');ctx.filter='grayscale(1) contrast(1.4)';ctx.drawImage(img,0,0,c.width,c.height);
-    const dataUrl=c.toDataURL('image/jpeg',0.88);
+    const ctx=c.getContext('2d');ctx.filter='grayscale(1)';ctx.drawImage(img,0,0,c.width,c.height);
+    const dataUrl=c.toDataURL('image/jpeg',0.92);
     const r=await fetch('/api/receipt/photo',{method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:dataUrl.split(',')[1]})});
@@ -1095,11 +1107,11 @@ def parse_receipt(text):
         if any(w in upper for w in _SKIP_WORDS):
             i += 1
             continue
-        m = re.search(r"^(.+?)\s+\$?(-?\d+\.\d{2})(?![0-9])", line)
+        m = re.search(r"^(.+?)\s+\$?(-?\d+[.,]\d{2})", line)
         if not m:
             i += 1
             continue
-        name, price = m.group(1).strip(" -—–_"), float(m.group(2))
+        name, price = m.group(1).strip(" -—–_"), float(m.group(2).replace(",", "."))
         if price <= 0 or len(name) < 2 or not re.search(r"[A-Za-z]{2}", name):
             i += 1
             continue
@@ -1341,7 +1353,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "JPEG or PNG only"}, 400)
             try:
                 proc = subprocess.run(
-                    ["tesseract", "stdin", "stdout", "--psm", "6"],
+                    ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6",
+                     "-c", "preserve_interword_spaces=1"],
                     input=img, capture_output=True, timeout=60)
             except subprocess.TimeoutExpired:
                 return self._json({"error": "OCR timed out, try a clearer photo"}, 504)
