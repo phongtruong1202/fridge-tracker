@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.13"
-APP_UPDATED = "2026-12-29 23:16 PST"
+APP_VERSION = "5.14"
+APP_UPDATED = "2026-12-29 23:25 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -1141,6 +1141,7 @@ function render(){
       </div>
       <div class="actions">
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
+        <button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button>
         <button class="need" onclick="need(${i.id})">Need</button>
         <button class="danger" onclick="used(${i.id})">Used up</button>
         ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
@@ -1284,6 +1285,14 @@ async function tossExpired(id){
   await fetch('/api/items/'+id+'?reason=expired',{method:'DELETE'});
   await load();
   showToast('☠️ '+i.name+' recorded as expired/wasted.');
+}
+async function genIcon(id,btn){
+  const old=btn.textContent; btn.disabled=true; btn.textContent='🎨 …';
+  try{
+    const r=await fetch('/api/items/'+id+'/icon',{method:'POST'});
+    if(r.ok){ toast('🎨 Icon applied'); await loadAll(); }
+    else{ const d=await r.json().catch(()=>({})); toast('⚠️ '+(d.error||'Icon failed')); btn.disabled=false; btn.textContent=old; }
+  }catch(e){ toast('⚠️ Icon failed'); btn.disabled=false; btn.textContent=old; }
 }
 async function used(id){
   const i=items.find(x=>x.id===id);
@@ -2234,7 +2243,7 @@ _icon_daily = {"day": "", "count": 0}
 ICON_DAILY_CAP = int(os.environ.get("FRIDGE_ICON_DAILY_CAP", "30"))
 
 
-def _icon_work(item_id, name):
+def _icon_work(item_id, name, force=False):
     try:
         canonical = _canonical_for(name)
         with db() as conn:
@@ -2246,7 +2255,7 @@ def _icon_work(item_id, name):
                          (canonical, item_id))
             conn.commit()
             has_photo = exists[0]
-        if has_photo:
+        if has_photo and not force:
             return
         # daily cap on paid generations (cache hits are free)
         if not os.path.exists(_icon_cache_path(canonical)):
@@ -2261,7 +2270,7 @@ def _icon_work(item_id, name):
         if not cached:
             return
         dest = os.path.join(HERE, f"item-{item_id}.jpg")
-        if os.path.exists(dest):
+        if os.path.exists(dest) and not force:
             return
         tmp = dest + f".tmp{threading.get_ident()}"
         with open(cached, "rb") as fsrc, open(tmp, "wb") as fdst:
@@ -2269,11 +2278,11 @@ def _icon_work(item_id, name):
         with db() as conn:
             row = conn.execute("SELECT photo FROM items WHERE id=?",
                                (item_id,)).fetchone()
-            if not row or row[0]:
+            if not row or (row[0] and not force):
                 os.remove(tmp)
                 return
             os.replace(tmp, dest)
-            conn.execute("UPDATE items SET photo=? WHERE id=? AND photo=0",
+            conn.execute("UPDATE items SET photo=? WHERE id=?",
                          (int(time.time()), item_id))
             conn.commit()
     except Exception:
@@ -2284,7 +2293,14 @@ def _icon_worker():
     while True:
         item_id, name = _icon_queue.get()
         try:
-            _icon_work(item_id, name)
+            # automatic path: canonical grouping only, no paid icon generation
+            canonical = _canonical_for(name)
+            with db() as conn:
+                conn.execute("UPDATE items SET canonical=? WHERE id=?",
+                             (canonical, item_id))
+                conn.commit()
+        except Exception:
+            pass
         finally:
             _icon_queue.task_done()
 
@@ -2982,6 +2998,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._do_login()
         if not self._authed():
             return self._json({"error": "login required"}, 401)
+        if path.startswith("/api/items/") and path.endswith("/icon"):
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            try:
+                item_id = int(path.split("/")[3])
+            except (ValueError, IndexError):
+                return self._json({"error": "not found"}, 404)
+            with db() as conn:
+                row = conn.execute("SELECT name FROM items WHERE id=?",
+                                   (item_id,)).fetchone()
+            if not row:
+                return self._json({"error": "not found"}, 404)
+            _icon_work(item_id, row[0], force=True)
+            with db() as conn:
+                chk = conn.execute("SELECT photo FROM items WHERE id=?",
+                                   (item_id,)).fetchone()
+            if chk and chk[0]:
+                return self._json({"ok": True})
+            return self._json({"error": "icon generation failed (check Gemini key/billing or daily cap)"}, 502)
         if path.startswith("/api/items/") and path.endswith("/photo"):
             try:
                 item_id = int(path.split("/")[3])
