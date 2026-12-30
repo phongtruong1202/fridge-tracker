@@ -183,3 +183,6 @@ v4.9 splash screen: background + logo first (~1.6s or tap), UI fades in.
 
 v5.0 category groups expandable/collapsible, state remembered per phone.
 Splash stays until Open inventory tapped.
+
+v5.1 prominent Scan/From photo/Barcode buttons; expiry pills +
+highlighted date field; cook mode all vs selected ingredients.

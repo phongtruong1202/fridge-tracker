@@ -336,6 +336,13 @@ PAGE = """<!doctype html>
   #splash .sub{font-size:14px;opacity:.9;animation:fadeSlide .7s .3s ease both}
   body:not(.splash) #splash{opacity:0;pointer-events:none}
   @media (prefers-reduced-motion:reduce){header,main,#splash{transition:none}}
+  .photo-btn{background:var(--accent);color:#fff;border:none;border-radius:14px;
+    padding:14px 10px;font-size:16px;font-weight:700;cursor:pointer;flex:1}
+  .exp-pill{display:inline-block;border-radius:999px;padding:2px 10px;font-weight:700;
+    font-size:13px;background:#e0f2fe;color:#075985}
+  .exp-pill.soon{background:#ffedd5;color:#c2410c}
+  .exp-pill.expired{background:#fee2e2;color:#b91c1c}
+  #expiry{border:2px solid #f59e0b;background:#fffbeb;font-weight:700}
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
@@ -415,8 +422,13 @@ PAGE = """<!doctype html>
         <option value="cooked">🍲 Cooked leftover</option>
         <option value="household">🧴 Household / non-food</option>
       </select>
-      <input id="expiry" type="date" aria-label="Expiry date">
+      <input id="expiry" type="date" aria-label="Expiry date" title="Expiry date">
       <button id="addbtn" onclick="add()">Add</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button>
+      <button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button>
+      <button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button>
     </div>
     <div class="chips">
       <span>Expiry:</span>
@@ -426,13 +438,10 @@ PAGE = """<!doctype html>
       <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
       <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
       <button type="button" class="chip" onclick="savePreset()">★ Save as quick-add</button>
-      <button type="button" class="chip" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button>
       <input type="file" id="item-scan" accept="image/*" capture="environment"
         style="display:none" onchange="scanItem(this)">
-      <button type="button" class="chip" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button>
       <input type="file" id="item-scan-file" accept="image/*"
         style="display:none" onchange="scanItem(this)">
-      <button type="button" class="chip" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button>
       <input type="file" id="barcode-photo" accept="image/*" capture="environment"
         style="display:none" onchange="scanBarcode(this)">
       <button type="button" class="chip" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button>
@@ -505,6 +514,13 @@ PAGE = """<!doctype html>
         </select>
         <button onclick="cookIdeas(this)">Suggest dishes</button>
       </div>
+      <div class="row" style="margin-top:8px">
+        <select id="cook-mode" onchange="renderCookPick()" aria-label="Ingredients">
+          <option value="all">Use all ingredients</option>
+          <option value="select">Select ingredients…</option>
+        </select>
+      </div>
+      <div id="cook-pick" style="display:none;margin-top:8px;max-height:220px;overflow:auto"></div>
       <div id="cook-result" style="margin-top:10px"></div>
     </div>
   </div>
@@ -805,10 +821,10 @@ function applySettings(st){
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
 function expiryHtml(d){ const n=daysLeft(d); if(n===null) return '';
-  if(n<0) return ' · <span class="expired">expired '+(-n)+'d ago</span>';
-  if(n===0) return ' · <span class="expired">expires today</span>';
-  if(n<=3) return ' · <span class="soon">expires in '+n+'d</span>';
-  return ' · expires '+esc(d); }
+  if(n<0) return '<span class="exp-pill expired">⚠️ expired '+(-n)+'d ago</span>';
+  if(n===0) return '<span class="exp-pill expired">⚠️ expires today</span>';
+  if(n<=3) return '<span class="exp-pill soon">⏰ expires in '+n+'d</span>';
+  return '<span class="exp-pill">📅 expires '+esc(d)+'</span>'; }
 function esc(s){ const e=document.createElement('div'); e.textContent=s; return e.innerHTML; }
 const EMOJI=[[/egg/,'🥚'],[/milk/,'🥛'],[/cheese/,'🧀'],[/chicken/,'🍗'],[/beef|steak/,'🥩'],
 [/pork|bacon|ham/,'🥓'],[/fish|salmon|tuna|shrimp/,'🐟'],[/rice/,'🍚'],[/bread|loaf|bun/,'🍞'],
@@ -1125,11 +1141,24 @@ function autoParseName(){
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
 }
 let receiptItems=[];
+function renderCookPick(){
+  const mode=document.getElementById('cook-mode').value;
+  const el=document.getElementById('cook-pick');
+  el.style.display=mode==='select'?'':'none';
+  if(mode!=='select') return;
+  el.innerHTML=items.length?items.map(i=>`<label style="display:flex;gap:10px;
+    align-items:center;padding:8px 4px;border-bottom:1px solid #e2e8f0">
+    <input type="checkbox" class="cook-check" value="${i.id}" checked
+      style="width:20px;height:20px">
+    <span>${esc(i.name)} <span style="color:#64748b">${i.qty}${i.unit?' '+esc(i.unit):''}</span></span>
+    </label>`).join(''):'<div class="empty">No items yet.</div>';
+}
 function toggleCook(){
   const b=document.getElementById('cook-box');
   const open=b.style.display==='none';
   b.style.display=open?'':'none';
   document.getElementById('cook-head').setAttribute('aria-expanded',open);
+  if(open) renderCookPick();
 }
 async function cookIdeas(btn){
   const el=document.getElementById('cook-result');
@@ -1137,7 +1166,10 @@ async function cookIdeas(btn){
   try{
     const r=await fetch('/api/cook',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({cuisine:document.getElementById('cuisine').value})});
+      body:JSON.stringify({cuisine:document.getElementById('cuisine').value,
+        ids:document.getElementById('cook-mode').value==='select'
+          ?[...document.querySelectorAll('.cook-check:checked')].map(c=>parseInt(c.value))
+          :null})});
     const d=await r.json();
     if(!r.ok){el.innerHTML='<p>'+esc(d.error||'Failed.')+'</p>';return;}
     el.innerHTML=d.recipes.map(x=>`<div class="item"><div class="grow">
@@ -2195,10 +2227,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/cook":
             d = self._body()
             cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
+            ids = d.get("ids")
             with db() as conn:
                 rows = conn.execute(
-                    "SELECT name, qty, unit, expiry, kind FROM items "
+                    "SELECT id, name, qty, unit, expiry, kind FROM items "
                     "ORDER BY (expiry=''), expiry").fetchall()
+            if isinstance(ids, list):
+                wanted = {int(x) for x in ids if str(x).isdigit()}
+                rows = [r for r in rows if r["id"] in wanted]
+                if not rows:
+                    return self._json({"error": "Select at least one ingredient."}, 400)
             if not rows:
                 return self._json({"error": "Inventory is empty."}, 400)
             inv = "; ".join(
