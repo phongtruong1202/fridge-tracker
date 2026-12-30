@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.18"
-APP_UPDATED = "2026-12-29 23:49 PST"
+APP_VERSION = "5.19"
+APP_UPDATED = "2026-12-29 23:51 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -1383,7 +1383,13 @@ async function testPush(){
   const d=await r.json().catch(()=>({}));
   alert(r.ok ? ('Test sent to '+d.sent+' device(s).') : (d.error||'Test failed.'));
 }
-if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}
+if('serviceWorker' in navigator){
+  let _swReloaded=false;
+  navigator.serviceWorker.addEventListener('controllerchange',()=>{
+    if(_swReloaded) return; _swReloaded=true; location.reload();
+  });
+  navigator.serviceWorker.register('/sw.js').then(r=>r.update()).catch(()=>{});
+}
 
 const NUM_WORDS={a:1,an:1,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,
   eight:8,nine:9,ten:10,eleven:11,twelve:12,half:0.5};
