@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.16"
-APP_UPDATED = "2026-12-29 23:36 PST"
+APP_VERSION = "5.17"
+APP_UPDATED = "2026-12-29 23:41 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -472,6 +472,9 @@ PAGE = """<!doctype html>
   :root[data-theme="dark"] .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}}
   .swatch.on{transform:scale(1.1);box-shadow:0 0 0 2px var(--card),0 0 0 4px var(--text)}
+
+  header{background:color-mix(in srgb,var(--accent) 28%,var(--bar))}
+  .tabs button{white-space:nowrap}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -822,7 +825,27 @@ function syncThemeColor(){
   const m=document.querySelector('meta[name="theme-color"]');
   if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
 }
-function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();renderSwatches();}
+function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();
+// Make every Settings section expandable/collapsible
+document.querySelectorAll('#view-set .setting').forEach(sec=>{
+  const h=sec.querySelector('h3');
+  if(!h) return;
+  const body=document.createElement('div');
+  body.className='setting-body'; body.style.display='none';
+  while(h.nextSibling) body.appendChild(h.nextSibling);
+  const btn=document.createElement('button');
+  btn.className='expand-head'; btn.setAttribute('aria-expanded','false');
+  btn.innerHTML='<span>'+h.innerHTML+'</span><span class="chevron">▶</span>';
+  btn.onclick=()=>{
+    const open=body.style.display==='none';
+    body.style.display=open?'':'none';
+    btn.setAttribute('aria-expanded',String(open));
+    btn.querySelector('.chevron').textContent=open?'▼':'▶';
+  };
+  h.replaceWith(btn);
+  sec.appendChild(body);
+});
+renderSwatches();}
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
