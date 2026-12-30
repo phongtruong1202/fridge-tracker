@@ -36,8 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.14"
-APP_UPDATED = "2026-12-29 23:25 PST"
+APP_VERSION = "5.15"
+APP_UPDATED = "2026-12-29 23:31 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -452,6 +452,12 @@ PAGE = """<!doctype html>
   .field label{font-size:12px;font-weight:600;color:var(--muted);padding-left:2px}
   .field input,.field select{width:100%;box-sizing:border-box}
   #shoplist .actions{display:flex!important;width:auto;margin-left:auto;flex:0 0 auto}
+
+  :root{--soft:color-mix(in srgb,var(--accent) 12%,transparent);--accent-hi:var(--accent)}
+  :root[data-theme="dark"]{--soft:color-mix(in srgb,var(--accent) 22%,transparent);--accent-hi:color-mix(in srgb,var(--accent) 45%,#ffffff)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--soft:color-mix(in srgb,var(--accent) 22%,transparent);--accent-hi:color-mix(in srgb,var(--accent) 45%,#ffffff)}}
+  button.ghost{background:var(--soft);color:var(--accent-hi);border:1px solid color-mix(in srgb,var(--accent-hi) 65%,transparent)}
+  .tabs button:not(.on){background:var(--soft);color:var(--accent-hi)}
 </style></head><body class="splash">
 <div id="bg"></div><div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
@@ -794,7 +800,15 @@ async function saveSetting(key,value){
   await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({[key]:String(value)})});
 }
-function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);}
+function syncThemeColor(){
+  const dark=document.documentElement.getAttribute('data-theme')==='dark'||
+    (!document.documentElement.hasAttribute('data-theme')&&
+     matchMedia('(prefers-color-scheme: dark)').matches);
+  const accent=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  const m=document.querySelector('meta[name="theme-color"]');
+  if(m) m.content=dark?'#0f172a':(accent||'#0b7285');
+}
+function setAccent(c){document.documentElement.style.setProperty('--accent',c);saveSetting('accent',c);syncThemeColor();}
 let dimTimer=null;
 function setDim(v,save){
   document.documentElement.style.setProperty('--dim',v/100);
@@ -955,10 +969,11 @@ async function refreshPage(btn){
 function setTheme(t){
   if(t==='system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme',t);
-  try{localStorage.setItem('fridge-theme',t);}catch(e){}
+  try{localStorage.setItem('fridge-theme',t);syncThemeColor();}catch(e){}
   const sel=document.getElementById('theme-sel'); if(sel) sel.value=t;
 }
 try{const _t=localStorage.getItem('fridge-theme'); if(_t) setTheme(_t);}catch(e){}
+syncThemeColor();
 let urgentFilter='';
 function setUrgent(f){ urgentFilter=(urgentFilter===f?'':f); render(); }
 function renderUrgent(){
