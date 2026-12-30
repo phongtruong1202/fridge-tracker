@@ -173,3 +173,6 @@ locations add Counter/Cabinet/Bathroom/Household; kind adds household
 (non-food, grey highlight/badge, filter).
 
 v4.6 inventory grouped by location category with icon + count headers.
+
+v4.7 tap/press feedback + fade-slide entrances (transform/opacity
+only, respects prefers-reduced-motion).

@@ -313,6 +313,19 @@ PAGE = """<!doctype html>
     gap:14px;align-items:center;box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:92vw}
   #toast button{background:#38bdf8;border:none;color:#082f49;font-weight:700;
     border-radius:10px;padding:7px 14px;cursor:pointer}
+  button{transition:transform .12s ease,opacity .12s ease,background .15s ease;
+    -webkit-tap-highlight-color:transparent;touch-action:manipulation}
+  button:active{transform:scale(.96);opacity:.85}
+  .chip:active,.qtybtn:active{transform:scale(.92)}
+  .tabs button:active{transform:scale(.98)}
+  @keyframes fadeSlide{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .item{animation:fadeSlide .25s ease both}
+  .card{animation:fadeSlide .3s ease both}
+  #toast{transition:opacity .2s ease,transform .2s ease}
+  @media (prefers-reduced-motion:reduce){
+    button,.item,.card,#toast{transition:none;animation:none}
+    button:active{transform:none}
+  }
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
