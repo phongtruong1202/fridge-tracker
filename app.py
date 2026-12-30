@@ -343,6 +343,13 @@ PAGE = """<!doctype html>
   .exp-pill.soon{background:#ffedd5;color:#c2410c}
   .exp-pill.expired{background:#fee2e2;color:#b91c1c}
   #expiry{border:2px solid #f59e0b;background:#fffbeb;font-weight:700}
+  .item.expired-item{background:rgba(220,38,38,.12);border:2px solid #dc2626;
+    border-radius:12px;padding:6px;animation:deadPulse 1.6s ease-in-out infinite}
+  @keyframes deadPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.0)}
+    50%{box-shadow:0 0 14px 2px rgba(220,38,38,.45)}}
+  .dead-badge{background:#7f1d1d;color:#fff;font-size:12px;font-weight:800;
+    border-radius:8px;padding:2px 9px;margin-left:6px;vertical-align:2px}
+  @media (prefers-reduced-motion:reduce){.item.expired-item{animation:none}}
   .thumb{width:46px;height:46px;border-radius:12px;object-fit:cover;flex:0 0 46px}
   .thumb-emoji{width:46px;height:46px;border-radius:12px;flex:0 0 46px;display:flex;
     align-items:center;justify-content:center;font-size:26px;background:rgba(255,255,255,.8)}
@@ -350,8 +357,9 @@ PAGE = """<!doctype html>
 <div id="dimmer"></div>
 <div id="splash" onclick="endSplash()">
   <div class="logo">🧊</div><div class="title">Fridge Tracker</div>
-  <button class="sub" style="background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.5);
-    color:#fff;border-radius:999px;padding:10px 22px;font-size:16px;cursor:pointer">
+  <button class="sub" style="background:rgba(15,23,42,.78);border:2px solid rgba(255,255,255,.85);
+    color:#fff;border-radius:999px;padding:12px 26px;font-size:17px;font-weight:700;
+    cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45);text-shadow:none">
     Open inventory <span class="chevron">▶</span></button>
 </div>
 <header style="display:flex;justify-content:space-between;align-items:center">
@@ -559,7 +567,8 @@ PAGE = """<!doctype html>
       </div>
       <div class="setting">
         <h3>Your data</h3>
-        <p>Export the inventory as a spreadsheet file, or download a full backup.</p>
+        <p>Export the inventory as a spreadsheet file, or download a full backup.
+        Auto-backup runs daily on the Pi (keeps 14 days). Last: <span id="last-backup">—</span></p>
         <div class="row">
           <button class="ghost" onclick="location.href='/api/export.csv'">Export CSV</button>
           <button class="ghost" onclick="location.href='/api/backup.db'">Backup database</button>
@@ -656,6 +665,7 @@ async function loadSettings(){
   if(st.dim!==undefined){document.getElementById('dim').value=st.dim;setDim(st.dim,false);}
   if(st.timezone)document.getElementById('timezone').value=st.timezone;
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
+  if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
   if(st.has_background) document.body.style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
 }
 async function uploadBg(input){
@@ -821,7 +831,7 @@ function applySettings(st){
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
 function expiryHtml(d){ const n=daysLeft(d); if(n===null) return '';
-  if(n<0) return '<span class="exp-pill expired">⚠️ expired '+(-n)+'d ago</span>';
+  if(n<0) return '<span class="exp-pill expired">☠️ expired '+(-n)+'d ago</span>';
   if(n===0) return '<span class="exp-pill expired">⚠️ expires today</span>';
   if(n<=3) return '<span class="exp-pill soon">⏰ expires in '+n+'d</span>';
   return '<span class="exp-pill">📅 expires '+esc(d)+'</span>'; }
@@ -907,6 +917,8 @@ function toggleCat(loc){
   render();
 }
 function render(){
+  document.getElementById('itemcount').textContent=items.length;
+  document.getElementById('shopcount').textContent=shopping.length;
   const q=document.getElementById('search').value.toLowerCase();
   const fl=document.getElementById('filter-loc').value;
   const sb=document.getElementById('sort-by').value;
@@ -924,9 +936,9 @@ function render(){
   const rest=shown.filter(i=>!locOrder.includes(i.location));
   if(rest.length) groups.push('Other');
   const rowHtml=i=>`
-    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}">
+    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}">
       ${itemIcon(i)}
-      <div class="grow"><div class="name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
+      <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
       <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
       <div class="qtyctl">
         <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
@@ -937,6 +949,7 @@ function render(){
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
         <button class="need" onclick="need(${i.id})">Need</button>
         <button class="danger" onclick="used(${i.id})">Used up</button>
+        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
       </div>
     </div>`;
   const collapsed=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
@@ -984,6 +997,9 @@ async function add(){
       location:document.getElementById('location').value,
       kind:document.getElementById('kind').value,
       expiry:document.getElementById('expiry').value};
+  if(payload.expiry&&payload.expiry<new Date().toISOString().slice(0,10)){
+    if(!confirm('Expiry '+payload.expiry+' is in the past. Add anyway?')) return;
+  }
   if(!editingId){
     const dup=items.find(i=>i.name.toLowerCase()===name.toLowerCase()
       &&(i.unit||'')===payload.unit&&i.location===payload.location
@@ -1023,7 +1039,16 @@ async function add(){
   document.getElementById('qty').value='1';
   setUnit('');
   document.getElementById('expiry').value='';
-  load();
+  await load();
+  showToast('✅ Added '+name+' ('+payload.qty+(payload.unit?' '+payload.unit:'')+
+    ') to '+payload.location);
+}
+function showToast(msg){
+  document.getElementById('toast-undo').style.display='none';
+  document.getElementById('toast-text').textContent=msg;
+  const t=document.getElementById('toast'); t.style.display='flex';
+  clearTimeout(undoTimer);
+  undoTimer=setTimeout(()=>{t.style.display='none';},3000);
 }
 async function bump(id,delta){
   const i=items.find(x=>x.id===id);
@@ -1056,6 +1081,13 @@ async function doUndo(){
     body:JSON.stringify({name:i.name,qty:i.qty,unit:i.unit,location:i.location,
       expiry:i.expiry,kind:i.kind||'raw'})});
   load();
+}
+async function tossExpired(id){
+  const i=items.find(x=>x.id===id); if(!i) return;
+  if(!confirm('Delete '+i.name+' as expired? It will be saved in consumption history as wasted for later analysis.')) return;
+  await fetch('/api/items/'+id+'?reason=expired',{method:'DELETE'});
+  await load();
+  showToast('☠️ '+i.name+' recorded as expired/wasted.');
 }
 async function used(id){
   const i=items.find(x=>x.id===id);
@@ -1482,12 +1514,45 @@ def _notify_expiring(force=False):
     return sent
 
 
+BACKUP_DIR = os.path.join(HERE, "backups")
+BACKUP_KEEP = 14
+
+
+def _auto_backup():
+    """Daily snapshot of fridge.db into backups/, keep last 14."""
+    today = _today().isoformat()
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    dest = os.path.join(BACKUP_DIR, f"fridge-{today}.db")
+    if os.path.exists(dest):
+        return
+    src = sqlite3.connect(DB)
+    try:
+        dst = sqlite3.connect(dest)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    files = sorted(f for f in os.listdir(BACKUP_DIR)
+                   if f.startswith("fridge-") and f.endswith(".db"))
+    for old in files[:-BACKUP_KEEP]:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, old))
+        except OSError:
+            pass
+    with db() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES ('last_backup', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (today,))
+        conn.commit()
+
+
 def _notify_loop():
     while True:
         try:
-            now = datetime.now()
-            if now.hour >= 8:
+            if _now().hour >= 8:
                 _notify_expiring()
+            _auto_backup()
         except Exception:
             pass
         time.sleep(3600)
@@ -1777,7 +1842,7 @@ RECEIPT_AI_PROMPT = (
 ITEM_AI_PROMPT = (
     "This is a grocery product photo or label. Identify the product. Reply "
     'with JSON only: {"name":"clean short name","qty":1,"unit":"Pcs",'
-    '"expiry":"YYYY-MM-DD or empty if no best-by date visible"}. unit one '
+    '"expiry":"YYYY-MM-DD or empty if no best-by date visible; if the year is ambiguous or would be in the past, use the next future year"}. unit one '
     "of Pcs,lb,oz,kg,g,ml,L,gallon,pack,bag,box,bottle,can,jar,carton,"
     "tray,tub,loaf,bunch,dozen.")
 
@@ -2147,7 +2212,8 @@ class Handler(BaseHTTPRequestHandler):
             if ai_out and str(ai_out.get("name") or "").strip():
                 expiry = str(ai_out.get("expiry") or "")
                 try:
-                    date.fromisoformat(expiry)
+                    if date.fromisoformat(expiry) < _today():
+                        expiry = ""
                 except ValueError:
                     expiry = ""
                 try:
@@ -2613,14 +2679,14 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) != 3 or parts[:2] != ["api", "items"] or not parts[2].isdigit():
             return self._json({"error": "not found"}, 404)
         reason = (parse_qs(urlparse(self.path).query).get("reason") or ["used_up"])[0]
-        if reason not in ("used_up", "zero", "manual"):
+        if reason not in ("used_up", "zero", "manual", "expired"):
             reason = "used_up"
         with db() as conn:
             row = conn.execute("SELECT * FROM items WHERE id = ?",
                                (int(parts[2]),)).fetchone()
             if row:
                 today = _today().isoformat()
-                wasted = 1 if row["expiry"] and row["expiry"] < today else 0
+                wasted = 1 if reason == "expired" or (row["expiry"] and row["expiry"] < today) else 0
                 conn.execute(
                     "INSERT INTO history (name, qty, unit, location, expiry, added,"
                     " removed, reason, wasted) VALUES (?,?,?,?,?,?,?,?,?)",

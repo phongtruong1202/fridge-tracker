@@ -186,3 +186,16 @@ Splash stays until Open inventory tapped.
 
 v5.1 prominent Scan/From photo/Barcode buttons; expiry pills +
 highlighted date field; cook mode all vs selected ingredients.
+
+v5.2 confirmation toast after adding an item.
+
+v5.3 past-expiry guard: scan drops past dates, add asks confirmation;
+item count updates on every render.
+
+v5.4 expired items: skull badge, red border, pulsing glow.
+
+v5.5 Toss expired button on expired items: confirm, delete, history
+reason=expired wasted=1.
+
+v5.6 daily auto-backup to backups/fridge-YYYY-MM-DD.db, keep 14,
+last-backup date in Settings.
