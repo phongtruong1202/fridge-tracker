@@ -137,3 +137,14 @@ behind its own expandable so header noise stays out of sight.
 
 v3.6 item icons: auto emoji by name keywords, optional per-item photo
 (256px thumbnail, cached, auth-only) via Photo button in add/edit form.
+
+v3.7 receipt import from photo library/files in addition to camera;
+.txt receipt files parse directly.
+
+v3.8 item row layout (qty controls nowrap group, actions row below),
+qty-to-zero delete prompt, receipt name cleanup toward the food itself
+(Fresh Coconut w/o Skincez C -> Fresh Coconut) via known-food matching.
+
+v3.9 consumption history: deleted items logged (name/qty/unit/location/
+expiry/added/removed/reason/wasted flag), Settings > Consumption history
+with totals, waste count, most-used, recent list.

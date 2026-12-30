@@ -170,6 +170,20 @@ def db():
         )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            qty REAL NOT NULL DEFAULT 1,
+            unit TEXT NOT NULL DEFAULT '',
+            location TEXT NOT NULL DEFAULT '',
+            expiry TEXT NOT NULL DEFAULT '',
+            added TEXT NOT NULL DEFAULT '',
+            removed TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT 'used_up',
+            wasted INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL DEFAULT ''
@@ -250,7 +264,8 @@ PAGE = """<!doctype html>
   .soon{color:#d9480f;font-weight:700}
   .expired{color:#c92a2a;font-weight:700}
   .qtybtn{width:44px;height:44px;flex:0 0 44px;font-size:22px;padding:0}
-  .qty{min-width:52px;text-align:center;font-weight:700}
+  .qty{min-width:52px;text-align:center;font-weight:700;white-space:nowrap}
+  .qtyctl{display:flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:auto}
   .empty{color:#64748b;text-align:center;padding:18px 0}
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
   .chips span{font-size:13px;color:#64748b;margin-right:2px}
@@ -289,7 +304,13 @@ PAGE = """<!doctype html>
   </div>
   <div id="sub-add" style="display:none">
   <div class="card">
-    <div class="chips" id="presets" style="margin-top:0"><span>Quick-add:</span></div>
+    <button class="expand-head" id="quick-head" aria-expanded="false"
+      aria-controls="quick-box" onclick="toggleQuick()">
+      <span>⚡ Quick-add</span><span class="chevron">▶</span>
+    </button>
+    <div id="quick-box" style="display:none;margin-top:10px">
+      <div class="chips" id="presets" style="margin-top:0"></div>
+    </div>
   </div>
   <div class="card">
     <div class="row">
@@ -345,8 +366,11 @@ PAGE = """<!doctype html>
     </button>
     <div id="receipt-box" style="display:none;margin-top:10px">
       <div class="row">
-        <button onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt photo</button>
+        <button onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt</button>
+        <button class="ghost" onclick="document.getElementById('receipt-file').click()">🖼️ Photo / file</button>
         <input type="file" id="receipt-photo" accept="image/*" capture="environment"
+          style="display:none" onchange="scanReceipt(this)">
+        <input type="file" id="receipt-file" accept="image/*,.txt,text/plain"
           style="display:none" onchange="scanReceipt(this)">
       </div>
       <p id="receipt-status" style="color:#64748b;font-size:14px;margin:8px 0">
@@ -416,6 +440,16 @@ PAGE = """<!doctype html>
         <div class="row">
           <button onclick="enablePush()">Enable notifications</button>
           <button class="ghost" onclick="testPush()">Send test</button>
+        </div>
+      </div>
+      <div class="setting">
+        <button class="expand-head" id="hist-head" aria-expanded="false"
+          aria-controls="hist-box" onclick="toggleHist()" style="font-size:16px">
+          <span>📊 Consumption history</span><span class="chevron">▶</span>
+        </button>
+        <div id="hist-box" style="display:none;margin-top:8px">
+          <p id="hist-summary" style="color:#64748b;font-size:14px;margin:0 0 8px">Loading…</p>
+          <div id="hist-list" style="font-size:14px"></div>
         </div>
       </div>
       <div class="setting">
@@ -641,9 +675,11 @@ function render(){
       ${itemIcon(i)}
       <div class="grow"><div class="name">${esc(i.name)}</div>
       <div class="meta">${esc(i.location)}${expiryHtml(i.expiry)}</div></div>
-      <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
-      <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-      <button class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
+      <div class="qtyctl">
+        <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
+        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+        <button class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
+      </div>
       <div class="actions">
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
         <button class="need" onclick="need(${i.id})">Need</button>
@@ -708,6 +744,14 @@ async function add(){
   load();
 }
 async function bump(id,delta){
+  const i=items.find(x=>x.id===id);
+  if(i&&delta<0&&i.qty+delta<=0){
+    if(confirm(i.name+' is down to 0. Delete it from the list?')){
+      await fetch('/api/items/'+id+'?reason=zero',{method:'DELETE'});
+      load();
+    }
+    return;
+  }
   await fetch('/api/items/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({delta})});
   load();
@@ -794,6 +838,28 @@ function autoParseName(){
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
 }
 let receiptItems=[];
+async function toggleHist(){
+  const b=document.getElementById('hist-box');
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  document.getElementById('hist-head').setAttribute('aria-expanded',open);
+  if(!open) return;
+  const r=await fetch('/api/history'); const d=await r.json();
+  document.getElementById('hist-summary').textContent=
+    d.total+' item(s) finished · '+d.wasted+' wasted (expired before use)'+
+    (d.top.length?' · most used: '+d.top.map(t=>t.name+' ×'+t.n).join(', '):'');
+  document.getElementById('hist-list').innerHTML=d.history.slice(0,30).map(h=>
+    `<div class="item"><div class="grow"><div class="name" style="font-size:15px">${esc(h.name)}</div>
+     <div class="meta">${h.qty} ${esc(h.unit)} · ${esc(h.added)} → ${esc(h.removed)}${h.wasted?' · <span class="expired">wasted</span>':''}</div></div></div>`
+  ).join('')||'<div class="empty">Nothing finished yet.</div>';
+}
+function toggleQuick(){
+  const b=document.getElementById('quick-box');
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  document.getElementById('quick-head').setAttribute('aria-expanded',open);
+  try{localStorage.setItem('quickOpen',open?'1':'0');}catch(e){}
+}
 function toggleOcr(){
   const b=document.getElementById('ocr-box');
   const open=b.style.display==='none';
@@ -809,6 +875,12 @@ function toggleReceipt(){
 async function scanReceipt(input){
   const file=input.files[0]; if(!file) return;
   const st=document.getElementById('receipt-status');
+  if(file.type==='text/plain'||file.name.toLowerCase().endsWith('.txt')){
+    document.getElementById('receipt-text').value=await file.text();
+    input.value='';
+    parseReceipt();
+    return;
+  }
   st.textContent='Reading receipt… (a few seconds on the Pi)';
   try{
     const img=await createImageBitmap(file);
@@ -876,6 +948,7 @@ async function confirmReceipt(){
   showSub('items');
   load();
 }
+try{if(localStorage.getItem('quickOpen')==='1')toggleQuick();}catch(e){}
 loadAll();
 </script></body></html>"""
 
@@ -1131,6 +1204,37 @@ _SKIP_WORDS = ("COUPON", "SUBTOTAL", "TOTAL", "TAX", "CHANGE", "CASH", "VISA",
                "THANK YOU", "RECEIPT", "STORE #", "CASHIER")
 
 
+
+_KNOWN_FOODS = [
+    "chicken breast", "ground beef", "ground pork", "coconut", "tofu",
+    "eggs", "egg", "milk", "cheese", "yogurt", "butter", "rice", "bread",
+    "dumplings", "noodles", "salmon", "shrimp", "pork", "beef", "chicken",
+    "spinach", "lettuce", "tomato", "potato", "onion", "garlic", "carrot",
+    "avocado", "banana", "apple", "orange", "lemon", "mushroom", "soy milk",
+    "salted soy bean milk", "bean milk", "jalapeno hot dog bread",
+    "hot dog bread", "cheese bar",
+]
+_FILLER = {"fresh", "organic", "premium", "select", "value", "pack", "family",
+           "size", "ez", "easy", "peel", "skinless", "boneless", "frozen"}
+
+
+def _clean_receipt_name(name):
+    """Trim OCR receipt names toward the food itself, no AI needed."""
+    name = re.sub(r"\[.*$", "", name)
+    name = re.split(r"\bw/o\b|\bwithout\b", name, flags=re.IGNORECASE)[0]
+    name = re.sub(r"[^A-Za-z0-9 /&'-]", " ", name)
+    words = [w for w in name.split() if len(w) > 1 or w.isdigit()]
+    lowered = " ".join(words).lower()
+    for food in sorted(_KNOWN_FOODS, key=len, reverse=True):
+        if food in lowered:
+            prefix = "Fresh " if lowered.startswith("fresh") and \
+                not food.startswith("fresh") else ""
+            return prefix + food.title()
+    kept = [w for w in words if w.lower() not in _FILLER]
+    cleaned = " ".join(kept or words).title()
+    return cleaned.replace("Bf ", "BF ")
+
+
 def parse_receipt(text):
     """Parse receipt text (pasted or OCR) into candidate items.
 
@@ -1176,10 +1280,7 @@ def parse_receipt(text):
             elif wm:
                 qty, unit = float(wm.group(1)), wm.group(2).lower()
                 i += 1
-        name = re.sub(r"\[.*$", "", name).strip(" -")
-        name = re.sub(r"\s+", " ", name).title()
-        name = name.replace("W/O", "w/o").replace("Bf ", "BF ")
-        name = re.sub(r"\s+[A-Za-z]$", "", name)
+        name = _clean_receipt_name(name)
         items.append({"name": name, "qty": qty, "unit": unit,
                       "location": location, "expiry_days": expiry_days,
                       "price": price})
@@ -1357,6 +1458,18 @@ class Handler(BaseHTTPRequestHandler):
                           {"ETag": etag,
                            "Cache-Control": "private, max-age=86400"})
             self.wfile.write(body)
+        elif path == "/api/history":
+            with db() as conn:
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM history ORDER BY id DESC LIMIT 200")]
+                total = conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+                wasted = conn.execute(
+                    "SELECT COUNT(*) FROM history WHERE wasted=1").fetchone()[0]
+                top = [dict(r) for r in conn.execute(
+                    "SELECT name, COUNT(*) AS n FROM history GROUP BY name COLLATE NOCASE"
+                    " ORDER BY n DESC LIMIT 5")]
+            return self._json({"history": rows, "total": total,
+                               "wasted": wasted, "top": top})
         elif path == "/api/export.csv":
             with db() as conn:
                 rows = conn.execute(
@@ -1744,9 +1857,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if len(parts) != 3 or parts[:2] != ["api", "items"] or not parts[2].isdigit():
             return self._json({"error": "not found"}, 404)
+        reason = (parse_qs(urlparse(self.path).query).get("reason") or ["used_up"])[0]
+        if reason not in ("used_up", "zero", "manual"):
+            reason = "used_up"
         with db() as conn:
-            conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
-            conn.commit()
+            row = conn.execute("SELECT * FROM items WHERE id = ?",
+                               (int(parts[2]),)).fetchone()
+            if row:
+                today = date.today().isoformat()
+                wasted = 1 if row["expiry"] and row["expiry"] < today else 0
+                conn.execute(
+                    "INSERT INTO history (name, qty, unit, location, expiry, added,"
+                    " removed, reason, wasted) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (row["name"], row["qty"], row["unit"], row["location"],
+                     row["expiry"], row["added"], today, reason, wasted))
+                conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
+                conn.commit()
         self._json({"ok": True})
 
     def log_message(self, *args):
