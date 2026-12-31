@@ -39,8 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.34"
-APP_UPDATED = "2026-12-30 18:05 PST"
+APP_VERSION = "5.35"
+APP_UPDATED = "2026-12-30 19:28 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -580,9 +580,14 @@ def _init_db():
             wasted INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    pcols = [r[1] for r in conn.execute("PRAGMA table_info(presets)")]
+    if "kind" not in pcols:
+        conn.execute("ALTER TABLE presets ADD COLUMN kind TEXT NOT NULL DEFAULT 'raw'")
     hcols = [r[1] for r in conn.execute("PRAGMA table_info(history)")]
     if "canonical" not in hcols:
         conn.execute("ALTER TABLE history ADD COLUMN canonical TEXT NOT NULL DEFAULT ''")
+    if "kind" not in hcols:
+        conn.execute("ALTER TABLE history ADD COLUMN kind TEXT NOT NULL DEFAULT 'raw'")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -629,7 +634,74 @@ def _parse_preset(d):
         days = 0
     raw_loc = str(d.get("location") or "Fridge").strip()[:20]
     loc = raw_loc if raw_loc in LOCATIONS else "Fridge"
-    return (name[:100], qty, str(d.get("unit") or "").strip()[:20], loc, days)
+    kind = "cooked" if str(d.get("kind") or "").lower() == "cooked" else "raw"
+    return (name[:100], qty, str(d.get("unit") or "").strip()[:20], loc, days, kind)
+
+
+def _frequent_items(conn, pinned_names, limit=8):
+    """Aggregate SQLite history for items added 2+ times, excluding pinned items.
+
+    Ranked by count DESC then recency DESC, capped at `limit`. Computes typical
+    shelf-life days (`expiry_days`) from (expiry - added) so callers always
+    derive a fresh expiry date relative to today.
+    """
+    rows = conn.execute(
+        "SELECT name, qty, unit, location, expiry, added, removed, kind "
+        "FROM history ORDER BY removed DESC, id DESC LIMIT 1000"
+    ).fetchall()
+    groups = {}
+    for r in rows:
+        name = str(r["name"] or "").strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key in pinned_names:
+            continue
+        recency = str(r["removed"] or r["added"] or "")
+        g = groups.get(key)
+        if g is None:
+            raw_loc = str(r["location"] or "Fridge").strip()
+            loc = raw_loc if raw_loc in LOCATIONS else "Fridge"
+            raw_kind = str(r["kind"] or "raw").lower()
+            kind = "cooked" if raw_kind == "cooked" else "raw"
+            g = {
+                "name": name,
+                "qty": r["qty"] if r["qty"] and r["qty"] > 0 else 1,
+                "unit": str(r["unit"] or ""),
+                "location": loc,
+                "kind": kind,
+                "count": 0,
+                "last_seen": recency,
+                "_spans": [],
+            }
+            groups[key] = g
+        g["count"] += 1
+        if recency > g["last_seen"]:
+            g["last_seen"] = recency
+        exp_s = str(r["expiry"] or "").strip()[:10]
+        add_s = str(r["added"] or "").strip()[:10]
+        if len(exp_s) == 10 and len(add_s) == 10:
+            try:
+                span = (date.fromisoformat(exp_s) - date.fromisoformat(add_s)).days
+                if 1 <= span <= 365:
+                    g["_spans"].append(span)
+            except ValueError:
+                pass
+    out = []
+    for g in groups.values():
+        if g["count"] < 2:
+            continue
+        spans = sorted(g.pop("_spans"))
+        if spans:
+            mid = len(spans) // 2
+            g["expiry_days"] = spans[mid] if len(spans) % 2 else round((spans[mid - 1] + spans[mid]) / 2)
+        else:
+            g["expiry_days"] = 0
+        out.append(g)
+    out.sort(key=lambda x: x["name"].lower())
+    out.sort(key=lambda x: x["last_seen"], reverse=True)
+    out.sort(key=lambda x: x["count"], reverse=True)
+    return out[:limit]
 
 
 PAGE = """<!doctype html>
@@ -1103,6 +1175,41 @@ PAGE = """<!doctype html>
   .move-row span{font-size:12px;font-weight:600;color:var(--muted)}
   .move-btn{font-size:12px!important;padding:6px 10px!important;border-radius:999px!important;min-height:32px}
   .empty-reset{margin-top:10px;font-size:14px;padding:8px 14px;border-radius:999px}
+  .add-mode-seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;
+    padding:4px;border-radius:14px;margin:0 0 12px;background:var(--card);border:1px solid var(--border)}
+  .add-mode-seg button{padding:8px 4px;font-size:12px;font-weight:700;border-radius:10px;
+    background:transparent;color:var(--muted);border:0;display:inline-flex;flex-direction:column;
+    align-items:center;justify-content:center;gap:3px;min-height:48px;line-height:1.1}
+  .add-mode-seg button.on{background:var(--accent);color:#fff}
+  .add-form .row{margin-top:10px}
+  .add-form .row:first-child{margin-top:0}
+  .add-form .field{min-width:0}
+  .add-form input,.add-form select{height:46px}
+  .add-form select{font-size:15px;padding:0 10px}
+  .add-exp-chips{margin-top:6px}
+  .more-opt-wrap{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+  .more-opt-head{font-size:14px;color:var(--muted);padding:4px 2px}
+  .more-opt-box{margin-top:8px}
+  .more-opt-box .chips.has-tips{margin-top:0}
+  .add-cta{width:100%;height:48px;margin-top:12px;font-size:17px;border-radius:12px}
+  .voice-panel-hint{font-size:13px;color:var(--muted);margin:8px 0 0;line-height:1.4}
+  .scan-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .scan-grid .photo-btn{font-size:12px;padding:12px 4px;gap:4px;flex-direction:column;min-height:64px}
+  .quick-sec{margin-bottom:14px}
+  .quick-sec:last-child{margin-bottom:0}
+  .quick-sec-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}
+  .quick-sec-title{background:transparent;border:0;padding:2px 0;font-size:14px;font-weight:800;
+    color:var(--text);display:inline-flex;align-items:center;gap:6px;cursor:default}
+  .quick-chips{display:flex;flex-wrap:wrap;gap:8px}
+  .quick-chip{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:999px;
+    font-size:14px;font-weight:600;cursor:pointer;max-width:100%;min-height:38px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border)}
+  .quick-chip.pinned{background:#fff7e6;color:#8a5a00;border-color:#f2d492}
+  :root[data-theme="dark"] .quick-chip.pinned{background:rgba(245,158,11,.16);color:#fde68a;border-color:rgba(245,158,11,.42)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .quick-chip.pinned{background:rgba(245,158,11,.16);color:#fde68a;border-color:rgba(245,158,11,.42)}}
+  .quick-chip .qc-meta{font-size:11px;font-weight:700;opacity:.75;font-variant-numeric:tabular-nums}
+  .quick-chip .x{color:#c92a2a;margin-left:2px;font-size:16px;line-height:1;padding:0 2px}
+  .quick-empty{font-size:13px;color:var(--muted);padding:4px 2px}
   @media (prefers-reduced-motion:reduce){
     .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray{transition:none}
     #door-hud:active,#door-note:active,.shelf-item:active{transform:none}
@@ -1140,95 +1247,130 @@ PAGE = """<!doctype html>
   <div id="view-inv">
   <div class="urgent-strip" id="urgent-strip"></div>
   <div id="sub-add" style="display:none">
-  <div class="card">
-    <div class="expand-row">
-      <button class="expand-head" id="quick-head" aria-expanded="false"
-        aria-controls="quick-box" onclick="toggleQuick()">
-        <span>⚡ Quick-add</span><span class="chevron">▶</span>
-      </button>
-      <button type="button" class="info-btn" data-tip="quickAdd" aria-label="Info: Quick-add">i</button>
-    </div>
-    <div id="quick-box" style="display:none;margin-top:10px">
-      <div class="chips" id="presets" style="margin-top:0"></div>
-    </div>
+  <div class="add-mode-seg" role="tablist" aria-label="Add item mode">
+    <button type="button" id="add-mode-manual" class="on" role="tab" aria-selected="true" onclick="setAddMode('manual')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      <span>Manual</span>
+    </button>
+    <button type="button" id="add-mode-voice" role="tab" aria-selected="false" onclick="setAddMode('voice')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+      <span>Voice</span>
+    </button>
+    <button type="button" id="add-mode-scan" role="tab" aria-selected="false" onclick="setAddMode('scan')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/></svg>
+      <span>Scan</span>
+    </button>
+    <button type="button" id="add-mode-quick" role="tab" aria-selected="false" onclick="setAddMode('quick')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span>Quick</span>
+    </button>
   </div>
+  <input type="file" id="item-scan" accept="image/*" capture="environment" style="display:none" onchange="scanItem(this)">
+  <input type="file" id="item-scan-file" accept="image/*" style="display:none" onchange="scanItem(this)">
+  <input type="file" id="barcode-photo" accept="image/*" capture="environment" style="display:none" onchange="scanBarcode(this)">
+  <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
+
+  <div id="add-panel-manual">
   <div class="card">
-    <div class="voice-bar">
+    <div class="add-form">
+      <div class="row">
+        <div class="field" style="flex:1 0 100%"><label for="name">Item name</label>
+        <input id="name" placeholder="Try: 2 lb ground beef" autocomplete="off" enterkeyhint="done" onblur="autoParseName()"></div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:0.85"><label for="qty">Qty</label>
+        <input id="qty" type="number" inputmode="decimal" min="0" step="any" value="1" aria-label="Quantity"></div>
+        <div class="field" style="flex:1.45"><label for="unit">Unit</label>
+        <select id="unit">
+          <option value="">— unit —</option>
+          <option value="Pcs">Pcs</option>
+          <option value="pack">pack</option>
+          <option value="bag">bag</option>
+          <option value="box">box</option>
+          <option value="bottle">bottle</option>
+          <option value="can">can</option>
+          <option value="jar">jar</option>
+          <option value="carton">carton</option>
+          <option value="tray">tray</option>
+          <option value="tub">tub</option>
+          <option value="loaf">loaf</option>
+          <option value="bunch">bunch</option>
+          <option value="dozen">dozen</option>
+          <option value="lb">lb</option>
+          <option value="oz">oz</option>
+          <option value="kg">kg</option>
+          <option value="g">g</option>
+          <option value="ml">ml</option>
+          <option value="L">L</option>
+          <option value="gallon">gallon</option>
+        </select></div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:0.9"><label for="location">Location</label>
+        <select id="location">
+          <option value="Fridge">🧊 Fridge</option>
+          <option value="Freezer">❄️ Freezer</option>
+          <option value="Crisper">🥬 Crisper</option>
+          <option value="Door">🚪 Door</option>
+        </select></div>
+        <div class="field" style="flex:1.35"><label for="kind">Prep</label>
+        <select id="kind" aria-label="Fresh or cooked leftover">
+          <option value="raw">🥕 Fresh</option>
+          <option value="cooked">🍱 Cooked / Leftover</option>
+        </select></div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1 0 100%"><label for="expiry">Expiry date (optional)</label>
+        <div class="date-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncExpiryState()" onchange="syncExpiryState()"><span class="date-ph">No expiry date</span></div></div>
+      </div>
+      <div class="chips add-exp-chips">
+        <button type="button" class="chip" onclick="setExpiry(3)">+3d</button>
+        <button type="button" class="chip" onclick="setExpiry(7)">+1w</button>
+        <button type="button" class="chip" onclick="setExpiry(14)">+2w</button>
+        <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
+        <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
+      </div>
+    </div>
+    <div class="more-opt-wrap">
+      <button type="button" class="expand-head more-opt-head" id="more-opt-head" aria-expanded="false" aria-controls="more-opt-box" onclick="toggleMoreOpts()">
+        <span>⋯ More options</span><span class="chevron">▶</span>
+      </button>
+      <div id="more-opt-box" class="more-opt-box" style="display:none">
+        <div class="chips has-tips">
+          <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button><button type="button" class="info-btn" data-tip="iconPhoto" aria-label="Info: Icon photo">i</button></span>
+          <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save quick-add</button><button type="button" class="info-btn" data-tip="savePreset" aria-label="Info: Save quick-add">i</button></span>
+          <span id="photo-state" style="font-size:13px;color:var(--muted)"></span>
+          <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
+        </div>
+      </div>
+    </div>
+    <button id="addbtn" class="add-cta" onclick="add()">Add to Fridge</button>
+  </div>
+  </div>
+
+  <div id="add-panel-voice" style="display:none">
+  <div class="card">
+    <div class="voice-bar" style="margin-bottom:0">
       <button type="button" id="voice-mic-btn" class="voice-btn" onclick="startVoiceDraft()" aria-label="Voice dictation" title="Voice dictation">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
       </button>
-      <input id="voice-draft" maxlength="300" placeholder="Voice / quick draft: 2 packs chicken in freezer expires in 10d" autocomplete="off" enterkeyhint="go" onkeydown="if(event.key==='Enter'){event.preventDefault();fillFromVoice();}">
+      <input id="voice-draft" maxlength="300" placeholder="Speak or type: 2 packs chicken in freezer 10d" autocomplete="off" enterkeyhint="go" onkeydown="if(event.key==='Enter'){event.preventDefault();fillFromVoice();}">
       <button type="button" id="voice-fill-btn" class="ghost voice-fill" onclick="fillFromVoice()">Fill</button>
       <button type="button" class="info-btn" data-tip="voiceDraft" aria-label="Info: Voice draft">i</button>
     </div>
-    <div id="voice-status" aria-live="polite"></div>
-    <div class="row">
-      <input id="name" style="flex:1 0 100%" placeholder="Item name — try: 2 lb ground beef" autocomplete="off" enterkeyhint="done" onblur="autoParseName()">
+    <div id="voice-status" style="margin-top:8px" aria-live="polite"></div>
+    <p class="voice-panel-hint">Tap the mic (or type a phrase) and tap <strong>Fill</strong>. We’ll switch to Manual with all fields pre-filled so you can review before saving.</p>
+  </div>
+  </div>
+
+  <div id="add-panel-scan" style="display:none">
+  <div class="card">
+    <div class="scan-grid">
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()"><span>🔍</span><span>Scan item</span></button><button type="button" class="info-btn" data-tip="scan" aria-label="Info: Scan item">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()"><span>🖼️</span><span>From photo</span></button><button type="button" class="info-btn" data-tip="photo" aria-label="Info: From photo">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()"><span>🏷️</span><span>Barcode</span></button><button type="button" class="info-btn" data-tip="barcode" aria-label="Info: Barcode">i</button></div>
     </div>
-    <div class="row" style="margin-top:8px">
-      <input id="qty" type="number" inputmode="decimal" min="0" step="any" value="1" aria-label="Quantity" style="flex:1">
-      <select id="unit" style="flex:1.4">
-        <option value="">— unit —</option>
-        <option value="Pcs">Pcs</option>
-        <option value="pack">pack</option>
-        <option value="bag">bag</option>
-        <option value="box">box</option>
-        <option value="bottle">bottle</option>
-        <option value="can">can</option>
-        <option value="jar">jar</option>
-        <option value="carton">carton</option>
-        <option value="tray">tray</option>
-        <option value="tub">tub</option>
-        <option value="loaf">loaf</option>
-        <option value="bunch">bunch</option>
-        <option value="dozen">dozen</option>
-        <option value="lb">lb</option>
-        <option value="oz">oz</option>
-        <option value="kg">kg</option>
-        <option value="g">g</option>
-        <option value="ml">ml</option>
-        <option value="L">L</option>
-        <option value="gallon">gallon</option>
-      </select>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <select id="location" style="flex:1"><option>Fridge</option><option>Freezer</option><option>Crisper</option><option>Door</option></select>
-      <select id="kind" aria-label="Raw or cooked" style="flex:1.2">
-        <option value="raw">🥬 Raw</option>
-        <option value="cooked">🍲 Cooked leftover</option>
-      </select>
-    </div>
-    <div class="row" style="margin-top:8px;align-items:flex-end">
-      <div class="field"><label for="expiry">Expiry date (optional)</label>
-      <div class="date-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncExpiryState()" onchange="syncExpiryState()"><span class="date-ph">No expiry date</span></div></div>
-      <button id="addbtn" onclick="add()" style="flex:0 0 auto;min-width:96px;height:46px">Add</button>
-    </div>
-    <div class="row" style="margin-top:12px">
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()">🔍 Scan item</button><button type="button" class="info-btn" data-tip="scan" aria-label="Info: Scan item">i</button></div>
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()">🖼️ From photo</button><button type="button" class="info-btn" data-tip="photo" aria-label="Info: From photo">i</button></div>
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()">🏷️ Barcode</button><button type="button" class="info-btn" data-tip="barcode" aria-label="Info: Barcode">i</button></div>
-    </div>
-    <div class="chips">
-      <span>Expiry:</span>
-      <button type="button" class="chip" onclick="setExpiry(3)">+3d</button>
-      <button type="button" class="chip" onclick="setExpiry(7)">+1w</button>
-      <button type="button" class="chip" onclick="setExpiry(14)">+2w</button>
-      <button type="button" class="chip" onclick="setExpiry(30)">+1m</button>
-      <button type="button" class="chip clear" onclick="setExpiry(0)">Clear</button>
-    </div>
-    <div class="chips has-tips">
-      <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Click to add Icon photo</button><button type="button" class="info-btn" data-tip="iconPhoto" aria-label="Info: Click to add Icon photo">i</button></span>
-      <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save as quick-add</button><button type="button" class="info-btn" data-tip="savePreset" aria-label="Info: Save as quick-add">i</button></span>
-      <input type="file" id="item-scan" accept="image/*" capture="environment"
-        style="display:none" onchange="scanItem(this)">
-      <input type="file" id="item-scan-file" accept="image/*"
-        style="display:none" onchange="scanItem(this)">
-      <input type="file" id="barcode-photo" accept="image/*" capture="environment"
-        style="display:none" onchange="scanBarcode(this)">
-      <input type="file" id="item-photo" accept="image/*" style="display:none" onchange="pickPhoto(this)">
-      <span id="photo-state" style="font-size:13px;color:var(--muted)"></span>
-      <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
-    </div>
+    <p id="scan-status" class="voice-panel-hint" aria-live="polite"></p>
   </div>
   <div class="card">
     <div class="expand-row">
@@ -1265,6 +1407,25 @@ PAGE = """<!doctype html>
     </div>
   </div>
   </div>
+
+  <div id="add-panel-quick" style="display:none">
+  <div class="card">
+    <div class="quick-sec">
+      <div class="quick-sec-head">
+        <button type="button" class="quick-sec-title" id="quick-head">📌 Pinned</button>
+        <button type="button" class="info-btn" data-tip="quickAdd" aria-label="Info: Quick-add">i</button>
+      </div>
+      <div class="quick-chips" id="presets"></div>
+    </div>
+    <div class="quick-sec">
+      <div class="quick-sec-head">
+        <span class="quick-sec-title">🔁 Frequent</span>
+      </div>
+      <div class="quick-chips" id="frequent-list"></div>
+    </div>
+  </div>
+  </div>
+  </div>
   <div id="sub-items">
   <div class="search-row">
     <div class="search-wrap">
@@ -1277,9 +1438,12 @@ PAGE = """<!doctype html>
   </div>
   <div class="row" style="margin:8px 0">
     <select id="filter-loc" onchange="render()" aria-label="Filter by compartment">
-      <option value="">All zones</option><option>Freezer</option>
-      <option>Fridge</option><option>Crisper</option><option>Door</option>
-      <option value="cooked">🍲 Leftovers only</option>
+      <option value="">All zones</option>
+      <option value="Freezer">❄️ Freezer</option>
+      <option value="Fridge">🧊 Fridge</option>
+      <option value="Crisper">🥬 Crisper</option>
+      <option value="Door">🚪 Door</option>
+      <option value="cooked">🍱 Leftovers only</option>
     </select>
     <select id="sort-by" onchange="render()" aria-label="Sort items">
       <option value="expiry">Sort: expiry</option>
@@ -1459,7 +1623,7 @@ PAGE = """<!doctype html>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
 <div id="info-tip" role="tooltip" aria-live="polite"><div class="it-body"><div class="it-title" id="info-tip-title"></div><div class="it-text" id="info-tip-text"></div></div><button type="button" class="it-close" onclick="hideInfo()" aria-label="Close">✕</button></div>
 <script>
-let items=[], presets=[], shopping=[], staples=[], editingId=null;
+let items=[], presets=[], frequent=[], shopping=[], staples=[], editingId=null, addMode='manual';
 const TIPS={
   scan:['🔍 Scan item','Opens your camera. Take a clear photo of the front label or best-by date — AI reads the name, quantity, unit, and expiry, and uses it as the item’s icon.'],
   photo:['🖼️ From photo','Pick an existing photo from your library — AI reads the label or expiry date and uses the photo as the item’s icon.'],
@@ -1515,6 +1679,26 @@ document.addEventListener('pointerout',e=>{
   if(btn && (!e.relatedTarget || !btn.contains(e.relatedTarget))) hideInfo();
 });
 document.addEventListener('keydown',e=>{ if(e.key==='Escape' && infoKey) hideInfo(); });
+function setAddMode(m){
+  hideInfo();
+  if(m!=='voice') stopVoiceRec();
+  addMode=['manual','voice','scan','quick'].includes(m)?m:'manual';
+  for(const k of ['manual','voice','scan','quick']){
+    const btn=document.getElementById('add-mode-'+k);
+    const panel=document.getElementById('add-panel-'+k);
+    if(btn){ btn.classList.toggle('on',k===addMode); btn.setAttribute('aria-selected',String(k===addMode)); }
+    if(panel) panel.style.display=(k===addMode)?'':'none';
+  }
+  if(addMode==='quick') loadPresets();
+}
+function toggleMoreOpts(force){
+  const b=document.getElementById('more-opt-box');
+  const h=document.getElementById('more-opt-head');
+  if(!b||!h) return;
+  const open=(force!==undefined)?Boolean(force):(b.style.display==='none');
+  b.style.display=open?'':'none';
+  h.setAttribute('aria-expanded',String(open));
+}
 function showSub(k){ show(k==='add'?'add':'inv'); }
 function show(v){
   hideInfo();
@@ -1658,12 +1842,28 @@ async function changePw(){
   else{const d=await r.json().catch(()=>({}));alert(d.error||'Change failed.');}
 }
 async function loadPresets(){
-  const r=await fetch('/api/presets'); if(r.status===401){location.reload();return;}
-  presets=await r.json(); renderPresets();
+  const r=await fetch('/api/quick'); if(r.status===401){location.reload();return;}
+  const d=await r.json();
+  presets=d.pinned||[]; frequent=d.frequent||[];
+  renderPresets();
 }
+const ZONE_ICO={Freezer:'❄️',Fridge:'🧊',Crisper:'🥬',Door:'🚪'};
 function renderPresets(){
-  document.getElementById('presets').innerHTML='<span>Quick-add:</span>'+presets.map(p=>
-    `<button type="button" class="preset" onclick="fillPreset(${p.id})">${esc(p.name)}<span class="x" onclick="event.stopPropagation();delPreset(${p.id})">×</span></button>`).join('');
+  const pinEl=document.getElementById('presets');
+  if(pinEl){
+    pinEl.innerHTML=presets.length?presets.map(p=>
+      `<button type="button" class="quick-chip pinned" onclick="fillPreset(${p.id})"><span>${ZONE_ICO[p.location]||'🧊'} ${esc(p.name)}</span>`+
+      `<span class="qc-meta">${p.qty}${p.unit?' '+esc(p.unit):''}</span>`+
+      `<span class="x" role="button" aria-label="Unpin ${escAttr(p.name)}" onclick="event.stopPropagation();delPreset(${p.id})">×</span></button>`
+    ).join(''):'<div class="quick-empty">No pinned items yet. Save one from Manual → More options → ★ Save quick-add.</div>';
+  }
+  const freqEl=document.getElementById('frequent-list');
+  if(freqEl){
+    freqEl.innerHTML=frequent.length?frequent.map((f,idx)=>
+      `<button type="button" class="quick-chip" onclick="fillFrequent(${idx})"><span>${ZONE_ICO[f.location]||'🧊'} ${esc(f.name)}</span>`+
+      `<span class="qc-meta">×${f.count}</span></button>`
+    ).join(''):'<div class="quick-empty">Items you add 2+ times will appear here automatically.</div>';
+  }
 }
 function setUnit(u){
   const sel=document.getElementById('unit');
@@ -1678,14 +1878,40 @@ function setUnit(u){
   sel.value=v;
 }
 const FRIDGE_LOCS=['Freezer','Fridge','Crisper','Door'];
+function flashFields(els){
+  clearTimeout(_voiceFlashTimer);
+  document.querySelectorAll('.draft-flash').forEach(x=>x.classList.remove('draft-flash'));
+  els.forEach(x=>x&&x.classList.add('draft-flash'));
+  _voiceFlashTimer=setTimeout(()=>els.forEach(x=>x&&x.classList.remove('draft-flash')),1000);
+}
+function applyQuickItem(q){
+  if(!q) return;
+  setAddMode('manual');
+  const nameEl=document.getElementById('name');
+  const qtyEl=document.getElementById('qty');
+  const unitEl=document.getElementById('unit');
+  const locEl=document.getElementById('location');
+  const kindEl=document.getElementById('kind');
+  const expEl=document.getElementById('expiry');
+  nameEl.value=q.name||'';
+  qtyEl.value=(q.qty!==undefined&&q.qty!==null)?q.qty:1;
+  setUnit(q.unit||'');
+  locEl.value=FRIDGE_LOCS.includes(q.location)?q.location:'Fridge';
+  kindEl.value=(q.kind==='cooked'?'cooked':'raw');
+  setExpiry(q.expiry_days||0);
+  const filled=[nameEl,qtyEl,locEl,kindEl];
+  if(q.unit) filled.push(unitEl);
+  if(q.expiry_days) filled.push(expEl);
+  flashFields(filled);
+  haptic(8);
+  showToast('Filled — review & tap Add to Fridge');
+  nameEl.focus();
+}
 function fillPreset(id){
-  const p=presets.find(x=>x.id===id); if(!p) return;
-  document.getElementById('name').value=p.name;
-  document.getElementById('qty').value=p.qty;
-  setUnit(p.unit);
-  document.getElementById('location').value=FRIDGE_LOCS.includes(p.location)?p.location:'Fridge';
-  setExpiry(p.expiry_days||0);
-  document.getElementById('name').focus();
+  const p=presets.find(x=>x.id===id); if(p) applyQuickItem(p);
+}
+function fillFrequent(idx){
+  const f=frequent[idx]; if(f) applyQuickItem(f);
 }
 async function savePreset(){
   const name=document.getElementById('name').value.trim(); if(!name){alert('Type an item name first.');return;}
@@ -1694,11 +1920,14 @@ async function savePreset(){
   await fetch('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name,qty:(v=>Number.isFinite(v)?v:1)(parseFloat(document.getElementById('qty').value)),
       unit:document.getElementById('unit').value.trim(),
-      location:document.getElementById('location').value,expiry_days:days})});
-  loadPresets();
+      location:document.getElementById('location').value,
+      kind:document.getElementById('kind').value,
+      expiry_days:days})});
+  await loadPresets();
+  showToast('📌 Pinned '+name+' to Quick');
 }
 async function delPreset(id){
-  if(!confirm('Remove this quick-add?')) return;
+  if(!confirm('Unpin this quick-add item?')) return;
   await fetch('/api/presets/'+id,{method:'DELETE'}); loadPresets();
 }
 async function loadShop(){
@@ -2077,7 +2306,7 @@ async function loadAll(){
   const r=await fetch('/api/bootstrap');
   if(r.status===401){location.reload();return;}
   const d=await r.json();
-  items=d.items; presets=d.presets; shopping=d.shopping; staples=d.staples||[]; renderStaples();
+  items=d.items; presets=d.presets; frequent=d.frequent||[]; shopping=d.shopping; staples=d.staples||[]; renderStaples();
   document.getElementById('last-updated').textContent='last refresh at '+
     new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
   render(); renderPresets(); renderShop(); applySettings(d.settings); maybeOpenDoors();
@@ -2130,8 +2359,9 @@ function itemIcon(i){
 let pendingPhoto=null;
 async function scanItem(input){
   const file=input.files[0]; if(!file) return;
-  const st=document.getElementById('photo-state');
-  st.textContent='reading label…';
+  const st=document.getElementById('scan-status')||document.getElementById('photo-state');
+  const pst=document.getElementById('photo-state');
+  st.textContent='Reading label…';
   try{
     const img=await createImageBitmap(file);
     const scale=Math.min(1.5,2000/Math.max(img.width,img.height));
@@ -2143,11 +2373,12 @@ async function scanItem(input){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
     const d=await r.json();
-    if(!r.ok){st.textContent=d.error||'scan failed';return;}
-    if(d.name) document.getElementById('name').value=d.name;
-    if(d.qty) document.getElementById('qty').value=d.qty;
-    if(d.unit) setUnit(d.unit);
-    if(d.expiry){document.getElementById('expiry').value=d.expiry;syncExpiryState();}
+    if(!r.ok){st.textContent=d.error||'Scan failed';return;}
+    const filled=[];
+    if(d.name){ const el=document.getElementById('name'); el.value=d.name; filled.push(el); }
+    if(d.qty){ const el=document.getElementById('qty'); el.value=d.qty; filled.push(el); }
+    if(d.unit){ setUnit(d.unit); filled.push(document.getElementById('unit')); }
+    if(d.expiry){ const el=document.getElementById('expiry'); el.value=d.expiry; syncExpiryState(); filled.push(el); }
     if(!pendingPhoto){
       const s2=Math.min(1,256/Math.max(img.width,img.height));
       const c2=document.createElement('canvas');
@@ -2155,14 +2386,19 @@ async function scanItem(input){
       c2.getContext('2d').drawImage(img,0,0,c2.width,c2.height);
       pendingPhoto=c2.toDataURL('image/jpeg',0.85).split(',')[1];
     }
-    st.textContent='check the fields, then tap Add ✓ (photo will be the icon)';
-  }catch(e){st.textContent='scan failed: '+e.message;}
+    st.textContent='';
+    if(pst) pst.textContent='photo ready ✓';
+    setAddMode('manual');
+    toggleMoreOpts(true);
+    flashFields(filled);
+    showToast('Label read — review & tap Add to Fridge ✓');
+  }catch(e){st.textContent='Scan failed: '+e.message;}
   input.value='';
 }
 async function scanBarcode(input){
   const file=input.files[0]; if(!file) return;
-  const st=document.getElementById('photo-state');
-  st.textContent='reading barcode…';
+  const st=document.getElementById('scan-status')||document.getElementById('photo-state');
+  st.textContent='Reading barcode…';
   try{
     const img=await createImageBitmap(file);
     const scale=Math.min(1,1600/Math.max(img.width,img.height));
@@ -2173,14 +2409,16 @@ async function scanBarcode(input){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
     const d=await r.json();
-    if(!r.ok){st.textContent=d.error||'barcode failed';return;}
-    document.getElementById('name').value=d.name;
-    if(d.qty) document.getElementById('qty').value=d.qty;
-    if(d.unit) setUnit(d.unit);
-    st.textContent='found via Open Food Facts'+
-      (d.allergens&&d.allergens.length?' · allergens: '+d.allergens.join(', '):'')+
-      ' — check, then tap Add ✓';
-  }catch(e){st.textContent='barcode failed: '+e.message;}
+    if(!r.ok){st.textContent=d.error||'Barcode failed';return;}
+    const filled=[];
+    const nameEl=document.getElementById('name'); nameEl.value=d.name; filled.push(nameEl);
+    if(d.qty){ const el=document.getElementById('qty'); el.value=d.qty; filled.push(el); }
+    if(d.unit){ setUnit(d.unit); filled.push(document.getElementById('unit')); }
+    st.textContent='';
+    setAddMode('manual');
+    flashFields(filled);
+    showToast('Found via Open Food Facts — review & tap Add to Fridge ✓');
+  }catch(e){st.textContent='Barcode failed: '+e.message;}
   input.value='';
 }
 async function pickPhoto(input){
@@ -2222,6 +2460,7 @@ function toggleTempUnit(e){
 }
 function quickAddZone(loc){
   show('add');
+  setAddMode('manual');
   const sel=document.getElementById('location');
   if(sel && FRIDGE_LOCS.includes(loc)) sel.value=loc;
   const n=document.getElementById('name');
@@ -2429,6 +2668,8 @@ function edit(id){
   const i=items.find(x=>x.id===id); if(!i) return;
   editingId=id;
   showSub('add');
+  setAddMode('manual');
+  toggleMoreOpts(true);
   document.getElementById('name').value=i.name;
   document.getElementById('qty').value=i.qty;
   setUnit(i.unit);
@@ -2453,8 +2694,9 @@ function cancelEdit(){
   const vd=document.getElementById('voice-draft'); if(vd) vd.value='';
   setVoiceStatus('');
   document.getElementById('kind').value='raw';
-  document.getElementById('addbtn').textContent='Add';
+  document.getElementById('addbtn').textContent='Add to Fridge';
   document.getElementById('canceledit').style.display='none';
+  toggleMoreOpts(false);
 }
 async function add(){
   const name=document.getElementById('name').value.trim();
@@ -2886,6 +3128,7 @@ function startVoiceSearch(){
   });
 }
 function applyDraftFields(d){
+  setAddMode('manual');
   const filled=[];
   const nameEl=document.getElementById('name');
   const qtyEl=document.getElementById('qty');
@@ -2902,11 +3145,9 @@ function applyDraftFields(d){
   expEl.value=d.expiry||'';
   syncExpiryState();
   if(d.expiry) filled.push(expEl);
-  clearTimeout(_voiceFlashTimer);
-  document.querySelectorAll('.draft-flash').forEach(x=>x.classList.remove('draft-flash'));
-  filled.forEach(x=>x.classList.add('draft-flash'));
-  _voiceFlashTimer=setTimeout(()=>filled.forEach(x=>x.classList.remove('draft-flash')),1000);
-  setVoiceStatus('Draft filled — review & tap Add ✓');
+  flashFields(filled);
+  setVoiceStatus('Draft filled — review & tap Add to Fridge ✓');
+  showToast('Draft filled — review & tap Add to Fridge ✓');
   haptic(10);
 }
 function startVoiceDraft(){
@@ -3165,7 +3406,6 @@ async function confirmReceipt(){
   showSub('items');
   load();
 }
-try{if(localStorage.getItem('quickOpen')==='1')toggleQuick();}catch(e){}
 loadAll();
 </script></body></html>"""
 
@@ -4735,13 +4975,15 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 staples = [dict(r) for r in conn.execute(
                     "SELECT * FROM staples ORDER BY name COLLATE NOCASE")]
+                pinned_names = {str(p.get("name") or "").strip().lower() for p in presets}
+                frequent = _frequent_items(conn, pinned_names, limit=8)
             settings.setdefault("timezone", "America/Los_Angeles")
             settings["server_time"] = _now().strftime("%a %b %d, %I:%M %p %Z")
             disk_bak = _last_backup_date()
             if disk_bak and disk_bak > (settings.get("last_backup") or ""):
                 settings["last_backup"] = disk_bak
-            self._json({"items": items, "presets": presets, "staples": staples,
-                        "shopping": shopping, "settings": settings})
+            self._json({"items": items, "presets": presets, "frequent": frequent,
+                        "staples": staples, "shopping": shopping, "settings": settings})
         elif path == "/api/settings":
             with db() as conn:
                 rows = conn.execute("SELECT key, value FROM settings").fetchall()
@@ -4877,6 +5119,13 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 rows = conn.execute("SELECT * FROM presets ORDER BY name COLLATE NOCASE").fetchall()
             self._json([dict(r) for r in rows])
+        elif path == "/api/quick":
+            with db() as conn:
+                pinned = [dict(r) for r in conn.execute(
+                    "SELECT * FROM presets ORDER BY name COLLATE NOCASE")]
+                pinned_names = {str(p.get("name") or "").strip().lower() for p in pinned}
+                frequent = _frequent_items(conn, pinned_names, limit=8)
+            self._json({"pinned": pinned, "frequent": frequent})
         elif path == "/api/shopping":
             with db() as conn:
                 rows = conn.execute("SELECT * FROM shopping ORDER BY name COLLATE NOCASE").fetchall()
@@ -5378,11 +5627,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "name required"}, 400)
             with db() as conn:
                 conn.execute(
-                    """INSERT INTO presets (name, qty, unit, location, expiry_days)
-                       VALUES (?,?,?,?,?)
+                    """INSERT INTO presets (name, qty, unit, location, expiry_days, kind)
+                       VALUES (?,?,?,?,?,?)
                        ON CONFLICT(name) DO UPDATE SET qty=excluded.qty,
                          unit=excluded.unit, location=excluded.location,
-                         expiry_days=excluded.expiry_days""", row)
+                         expiry_days=excluded.expiry_days, kind=excluded.kind""", row)
                 conn.commit()
             return self._json({"ok": True}, 201)
         if path == "/api/shopping":
@@ -5609,10 +5858,11 @@ class Handler(BaseHTTPRequestHandler):
                 wasted = 1 if reason == "expired" or (row["expiry"] and row["expiry"] < today) else 0
                 conn.execute(
                     "INSERT INTO history (name, qty, unit, location, expiry, added,"
-                    " removed, reason, wasted, canonical) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    " removed, reason, wasted, canonical, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], row["unit"], row["location"],
                      row["expiry"], row["added"], today, reason, wasted,
-                     row["canonical"] if "canonical" in row.keys() else ""))
+                     row["canonical"] if "canonical" in row.keys() else "",
+                     row["kind"] if "kind" in row.keys() and row["kind"] == "cooked" else "raw"))
                 conn.execute("DELETE FROM items WHERE id = ?", (int(parts[2]),))
                 conn.commit()
             try:

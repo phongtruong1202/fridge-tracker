@@ -374,7 +374,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.34")
+        self.assertEqual(app.APP_VERSION, "5.35")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -842,7 +842,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                 os.environ["FRIDGE_VOSK_MODEL"] = prev_env
 
     def test_v534_inventory_voice_search_ui_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.34")
+        self.assertEqual(app.APP_VERSION, "5.35")
         # Inventory mic button must run Voice Search in place, NOT switch to +Add.
         self.assertIn(
             'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
@@ -865,17 +865,36 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
 
     def test_v534_fridge_only_zones_immersive_view_and_door_note(self):
         self.assertEqual(app.LOCATIONS, ("Freezer", "Fridge", "Crisper", "Door"))
-        # Add/filter selectors must only offer fridge compartments and raw/cooked kinds.
+        # Add/filter selectors must only offer fridge compartments (with icons) and raw/cooked kinds.
         loc_sel = app.PAGE.split('id="location"', 1)[1].split("</select>", 1)[0]
         flt_sel = app.PAGE.split('id="filter-loc"', 1)[1].split("</select>", 1)[0]
         kind_sel = app.PAGE.split('id="kind"', 1)[1].split("</select>", 1)[0]
-        for zone in ("Freezer", "Fridge", "Crisper", "Door"):
-            self.assertIn(f"<option>{zone}</option>", loc_sel)
-            self.assertIn(f"<option>{zone}</option>", flt_sel)
+        for zone, ico in (("Freezer", "❄️"), ("Fridge", "🧊"), ("Crisper", "🥬"), ("Door", "🚪")):
+            self.assertIn(f'<option value="{zone}">{ico} {zone}</option>', loc_sel)
+            self.assertIn(f'<option value="{zone}">{ico} {zone}</option>', flt_sel)
         for non_fridge in ("Pantry", "Counter", "Cabinet", "Bathroom", "Household"):
             self.assertNotIn(non_fridge, loc_sel)
             self.assertNotIn(non_fridge, flt_sel)
         self.assertNotIn("household", kind_sel)
+        self.assertIn('<option value="raw">🥕 Fresh</option>', kind_sel)
+        self.assertIn('<option value="cooked">🍱 Cooked / Leftover</option>', kind_sel)
+        self.assertNotIn("🥬 Raw", kind_sel)
+        # 4-mode +Add switcher (Manual | Voice | Scan | Quick) + collapsed More options.
+        sub_add = app.PAGE.split('id="sub-add"', 1)[1].split('id="sub-items"', 1)[0]
+        for tok in (
+            'id="add-mode-manual"', 'id="add-mode-voice"',
+            'id="add-mode-scan"', 'id="add-mode-quick"',
+            'id="add-panel-manual"', 'id="add-panel-voice"',
+            'id="add-panel-scan"', 'id="add-panel-quick"',
+            'id="more-opt-head"', 'id="more-opt-box"',
+            'id="frequent-list"', "📌 Pinned", "🔁 Frequent",
+        ):
+            self.assertIn(tok, sub_add)
+        i_form = sub_add.index('class="add-form"')
+        i_exp = sub_add.index('add-exp-chips')
+        i_more = sub_add.index('id="more-opt-head"')
+        i_cta = sub_add.index('id="addbtn"')
+        self.assertTrue(i_form < i_exp < i_more < i_cta)
         # Immersive Fridge View, closed-door HUD + sticky note, and 1-tap zone move hooks.
         for tok in (
             'id="door-hud"', 'id="door-note"', 'id="view-btn-fridge"', 'id="view-btn-list"',
@@ -935,6 +954,87 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
             st, _, _ = self.request(
                 "DELETE", route, headers={"Authorization": "Bearer test-api-token"})
             self.assertEqual(st, 403, route)
+
+    def test_v535_hybrid_quick_pinned_and_frequent(self):
+        # Auth check on /api/quick.
+        st_unauth, _, _ = self.request("GET", "/api/quick", headers={"Cookie": ""})
+        self.assertEqual(st_unauth, 401)
+
+        with app.db() as conn:
+            conn.execute("DELETE FROM presets")
+            conn.commit()
+
+        # Pin one cooked leftover preset (verifies kind persistence too).
+        st, _, _ = self.request("POST", "/api/presets", {
+            "name": "Braised Pork", "qty": 1, "unit": "tub",
+            "location": "Fridge", "expiry_days": 4, "kind": "cooked",
+        })
+        self.assertEqual(st, 201)
+
+        # Seed history:
+        # - Braised Pork x3 (should be EXCLUDED from frequent because it is pinned)
+        # - Oat Milk x3 (highest count, shelf life 10d & 14d -> median 12d, Door)
+        # - Salmon x2 (newer recency 2026-12-29, Freezer, cooked)
+        # - Blueberries x2 (older recency 2026-12-20, Crisper)
+        # - Rare Truffle x1 (count < 2 -> EXCLUDED)
+        # - Plus 8 extra 2x items to prove hard cap at 8.
+        rows = [
+            ("Braised Pork", 1, "tub", "Fridge", "2026-12-24", "2026-12-20", "2026-12-23", "cooked"),
+            ("Braised Pork", 1, "tub", "Fridge", "2026-12-14", "2026-12-10", "2026-12-13", "cooked"),
+            ("Braised Pork", 1, "tub", "Fridge", "2026-12-04", "2026-12-01", "2026-12-03", "cooked"),
+            ("Oat Milk", 1, "carton", "Door", "2026-12-30", "2026-12-16", "2026-12-28", "raw"),
+            ("Oat Milk", 1, "carton", "Door", "2026-12-12", "2026-12-02", "2026-12-10", "raw"),
+            ("Oat Milk", 1, "carton", "Door", "", "2026-11-20", "2026-11-25", "raw"),
+            ("Salmon", 2, "lb", "Freezer", "2027-01-29", "2026-12-29", "2026-12-29", "cooked"),
+            ("Salmon", 1, "lb", "Freezer", "2027-01-05", "2026-12-06", "2026-12-15", "raw"),
+            ("Blueberries", 1, "pack", "Crisper", "2026-12-25", "2026-12-18", "2026-12-20", "raw"),
+            ("Blueberries", 1, "pack", "Crisper", "2026-12-12", "2026-12-05", "2026-12-09", "raw"),
+            ("Rare Truffle", 1, "Pcs", "Fridge", "2026-12-30", "2026-12-28", "2026-12-29", "raw"),
+        ]
+        for idx in range(8):
+            rows.append((f"Extra Item {idx}", 1, "pack", "Fridge", "2026-12-10", "2026-12-05", f"2026-12-0{idx+1}", "raw"))
+            rows.append((f"Extra Item {idx}", 1, "pack", "Fridge", "2026-11-10", "2026-11-05", "2026-11-08", "raw"))
+
+        with app.db() as conn:
+            conn.executemany(
+                "INSERT INTO history(name,qty,unit,location,expiry,added,removed,reason,wasted,kind) "
+                "VALUES(?,?,?,?,?,?,?,'used_up',0,?)", rows)
+            conn.commit()
+
+        st, _, body = self.request("GET", "/api/quick")
+        self.assertEqual(st, 200, body)
+        data = json.loads(body)
+        pinned = data["pinned"]
+        freq = data["frequent"]
+
+        self.assertEqual(len(pinned), 1)
+        self.assertEqual(pinned[0]["name"], "Braised Pork")
+        self.assertEqual(pinned[0]["kind"], "cooked")
+
+        # Hard cap at 8, excludes pinned ("Braised Pork") and count<2 ("Rare Truffle").
+        self.assertEqual(len(freq), 8)
+        names = [f["name"] for f in freq]
+        self.assertNotIn("Braised Pork", names)
+        self.assertNotIn("Rare Truffle", names)
+
+        # Ranked by count DESC (Oat Milk x3 first), then recency DESC (Salmon 12-29 before Blueberries 12-20).
+        self.assertEqual(names[0], "Oat Milk")
+        self.assertEqual(names[1], "Salmon")
+        self.assertEqual(names[2], "Blueberries")
+
+        # Typical shelf-life days computed dynamically (never a stale static expiry date).
+        oat = freq[0]
+        self.assertEqual(oat["count"], 3)
+        self.assertEqual(oat["location"], "Door")
+        self.assertEqual(oat["expiry_days"], 12)
+        self.assertNotIn("expiry", oat)
+
+        sal = freq[1]
+        self.assertEqual(sal["qty"], 2)
+        self.assertEqual(sal["unit"], "lb")
+        self.assertEqual(sal["location"], "Freezer")
+        self.assertEqual(sal["kind"], "cooked")
+        self.assertEqual(sal["expiry_days"], 30)
 
 
 if __name__ == "__main__":
