@@ -39,8 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.36"
-APP_UPDATED = "2026-12-30 20:20 PST"
+APP_VERSION = "5.37"
+APP_UPDATED = "2026-12-30 21:20 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -521,6 +521,8 @@ def _init_db():
         conn.execute("ALTER TABLE items ADD COLUMN kind TEXT NOT NULL DEFAULT 'raw'")
     if "canonical" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN canonical TEXT NOT NULL DEFAULT ''")
+    if "planned_qty" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN planned_qty REAL NOT NULL DEFAULT 0")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS canonical_map (
             name_norm TEXT PRIMARY KEY,
@@ -594,6 +596,48 @@ def _init_db():
             value TEXT NOT NULL DEFAULT ''
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            created TEXT NOT NULL DEFAULT ''
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS api_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL DEFAULT '',
+            actor TEXT NOT NULL DEFAULT '',
+            client TEXT NOT NULL DEFAULT '',
+            ip TEXT NOT NULL DEFAULT '',
+            method TEXT NOT NULL DEFAULT '',
+            path TEXT NOT NULL DEFAULT '',
+            status INTEGER NOT NULL DEFAULT 0,
+            ms INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS cook_plan (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            uses_json TEXT NOT NULL DEFAULT '[]',
+            missing_json TEXT NOT NULL DEFAULT '[]',
+            steps TEXT NOT NULL DEFAULT '',
+            cuisine TEXT NOT NULL DEFAULT 'any',
+            meal_style TEXT NOT NULL DEFAULT 'any',
+            diet TEXT NOT NULL DEFAULT 'none',
+            priority INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL DEFAULT '',
+            item_id INTEGER,
+            planned_qty REAL NOT NULL DEFAULT 0
+        )"""
+    )
+    cpcols = [r[1] for r in conn.execute("PRAGMA table_info(cook_plan)")]
+    if "item_id" not in cpcols:
+        conn.execute("ALTER TABLE cook_plan ADD COLUMN item_id INTEGER")
+    if "planned_qty" not in cpcols:
+        conn.execute("ALTER TABLE cook_plan ADD COLUMN planned_qty REAL NOT NULL DEFAULT 0")
     if conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0] == 0:
         conn.executemany(
             "INSERT OR IGNORE INTO presets (name, qty, unit, location, expiry_days) VALUES (?,?,?,?,?)",
@@ -636,6 +680,206 @@ def _parse_preset(d):
     loc = raw_loc if raw_loc in LOCATIONS else "Fridge"
     kind = "cooked" if str(d.get("kind") or "").lower() == "cooked" else "raw"
     return (name[:100], qty, str(d.get("unit") or "").strip()[:20], loc, days, kind)
+
+
+COOK_STYLE_LABELS = {
+    "any": "",
+    "quick": "quick (under 20 minutes)",
+    "high-protein": "high-protein",
+    "one-pan": "one-pan / easy cleanup",
+    "healthy": "healthy and light",
+    "comfort": "comfort food",
+    "soup": "soup or stew",
+    "meal-prep": "meal-prep friendly",
+}
+COOK_DIET_LABELS = {
+    "none": "",
+    "low-carb": "low-carb / keto",
+    "vegetarian": "vegetarian",
+    "pescatarian": "pescatarian",
+    "gluten-free": "gluten-free",
+    "dairy-free": "dairy-free",
+    "low-sodium": "low-sodium",
+}
+_PANTRY_BASICS = frozenset({
+    "salt", "sea salt", "kosher salt", "table salt", "fine salt", "flaky salt",
+    "pepper", "black pepper", "white pepper", "ground pepper", "ground black pepper",
+    "cracked pepper", "cracked black pepper", "freshly ground black pepper",
+    "salt and pepper", "salt & pepper", "salt/pepper",
+    "water", "warm water", "cold water", "hot water", "boiling water", "ice water",
+    "oil", "cooking oil", "neutral oil", "vegetable oil", "canola oil",
+    "olive oil", "extra virgin olive oil", "extra-virgin olive oil", "sesame oil",
+    "soy sauce", "light soy sauce", "dark soy sauce", "fish sauce",
+    "sugar", "white sugar", "brown sugar", "granulated sugar",
+    "butter", "unsalted butter", "salted butter",
+    "vinegar", "white vinegar", "rice vinegar", "apple cider vinegar",
+    "garlic powder", "onion powder", "paprika", "chili flakes", "red pepper flakes",
+    "cayenne", "cayenne pepper", "dried oregano", "dried thyme", "dried basil",
+    "cornstarch", "corn starch", "flour", "all-purpose flour", "all purpose flour",
+    "baking soda", "baking powder", "seasoning", "spices", "basic spices",
+    "muoi", "muối", "tieu", "tiêu", "duong", "đường", "dau an", "dầu ăn",
+    "nuoc", "nước", "nuoc mam", "nước mắm", "nuoc tuong", "nước tương",
+    "bot ngot", "bột ngọt", "hat nem", "hạt nêm",
+})
+_PANTRY_LEAD_RE = re.compile(
+    r"^(?:a\s+|an\s+|some\s+|pinch\s+of\s+|dash\s+of\s+|splash\s+of\s+|"
+    r"\d+(?:[./]\d+)?\s*(?:tsp|tbsp|teaspoons?|tablespoons?|cups?|oz|g|ml|pinch(?:es)?|dash(?:es)?)?\s*(?:of\s+)?)+",
+    re.IGNORECASE,
+)
+
+
+def _is_pantry_basic(item_name):
+    s = unicodedata.normalize("NFC", str(item_name or "")).strip().lower()
+    if not s:
+        return True
+    s = re.sub(r"\([^)]*\)", "", s).strip()
+    s = re.sub(r"\b(?:to taste|optional|as needed|for frying|for cooking|for sautéing|for sauteing)\b", "", s).strip(" ,.-")
+    s = _PANTRY_LEAD_RE.sub("", s).strip(" ,.-")
+    s = re.sub(r"\s+", " ", s)
+    if not s or s in _PANTRY_BASICS:
+        return True
+    # Catch compound phrases like "salt & black pepper" or "olive oil and salt"
+    parts = [p.strip() for p in re.split(r"\s*(?:,|&|/|\band\b|\bor\b)\s*", s) if p.strip()]
+    if parts and all(p in _PANTRY_BASICS for p in parts):
+        return True
+    return False
+
+
+def _filter_pantry_basics(items_list):
+    out = []
+    for raw in items_list or []:
+        txt = str(raw or "").strip()[:60]
+        if txt and not _is_pantry_basic(txt):
+            out.append(txt)
+    return out[:10]
+
+
+def _serialize_cook_plan(row):
+    try:
+        uses = json.loads(row["uses_json"] or "[]")
+    except Exception:
+        uses = []
+    try:
+        missing = json.loads(row["missing_json"] or "[]")
+    except Exception:
+        missing = []
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "uses": uses if isinstance(uses, list) else [],
+        "missing": missing if isinstance(missing, list) else [],
+        "steps": row["steps"] or "",
+        "cuisine": row["cuisine"] or "any",
+        "meal_style": row["meal_style"] or "any",
+        "diet": row["diet"] or "none",
+        "priority": int(row["priority"] or 0),
+        "created": row["created"] or "",
+        "item_id": row["item_id"] if "item_id" in row.keys() else None,
+        "planned_qty": float(row["planned_qty"] or 0) if "planned_qty" in row.keys() else 0.0,
+    }
+
+
+def _default_bought_location(conn, item_name):
+    section_defaults = {
+        "Produce": ("Crisper", 7), "Meat": ("Fridge", 3),
+        "Seafood": ("Fridge", 2), "Dairy & Eggs": ("Fridge", 10),
+        "Frozen": ("Freezer", 90), "Bakery": ("Fridge", 5),
+        "Pantry": ("Fridge", 14), "Other": ("Fridge", 7),
+    }
+    location, expiry_days = section_defaults.get(_section(item_name), ("Fridge", 7))
+    preset = conn.execute(
+        "SELECT * FROM presets WHERE name=? COLLATE NOCASE", (item_name,)
+    ).fetchone()
+    prior = conn.execute(
+        "SELECT * FROM items WHERE name=? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+        (item_name,),
+    ).fetchone()
+    if prior is None:
+        prior = conn.execute(
+            "SELECT * FROM history WHERE name=? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+            (item_name,),
+        ).fetchone()
+    unit = ""
+    kind = None
+    if prior is not None:
+        if prior["location"] in LOCATIONS:
+            location = prior["location"]
+        unit = prior["unit"] or ""
+        try:
+            kind = prior["kind"]
+        except (IndexError, KeyError):
+            kind = None
+    if preset is not None:
+        if preset["location"] in LOCATIONS:
+            location = preset["location"]
+        unit = unit or (preset["unit"] or "")
+        if preset["expiry_days"]:
+            expiry_days = preset["expiry_days"]
+    return location, expiry_days, unit, (kind if kind in ("raw", "cooked") else "raw")
+
+
+def _local_ai_sort(rows, prompt_text):
+    """Deterministic local smart-sort fallback when Gemini is unavailable/offline."""
+    p = unicodedata.normalize("NFC", str(prompt_text or "")).lower().strip()
+    today_s = _today().isoformat()
+    tokens = [w for w in re.findall(r"[^\W_]{2,}", p, re.UNICODE)
+              if w not in ("sort", "by", "for", "the", "and", "with", "first", "show", "items", "food", "use", "make", "best", "top", "my", "in", "to", "of", "a", "an")]
+    want_protein = any(k in p for k in ("protein", "meat", "keto", "low-carb", "low carb", "gym", "muscle", "workout", "high-protein", "high protein"))
+    want_breakfast = any(k in p for k in ("breakfast", "morning", "brunch"))
+    want_quick = any(k in p for k in ("quick", "fast", "easy", "lunch", "leftover", "ready", "snack"))
+    want_expiring = any(k in p for k in ("expir", "urgent", "soon", "waste", "oldest", "spoil", "tonight", "today"))
+    want_healthy = any(k in p for k in ("healthy", "light", "salad", "veggie", "vegetable", "vegan", "vegetarian", "fresh", "green"))
+    want_dinner = any(k in p for k in ("dinner", "supper", "cook", "meal", "soup", "stew", "stir"))
+    want_freezer = any(k in p for k in ("freez", "frozen"))
+
+    protein_kw = ("chicken", "beef", "steak", "pork", "salmon", "fish", "shrimp", "tuna", "turkey", "duck", "egg", "tofu", "yogurt", "greek yogurt", "cottage", "ham", "bacon", "sausage", "lamb", "thịt", "gà", "bò", "heo", "cá", "tôm", "trứng", "đậu")
+    breakfast_kw = ("egg", "milk", "yogurt", "bread", "toast", "bacon", "sausage", "banana", "berry", "berries", "cheese", "avocado", "butter", "coffee", "juice", "ham", "trứng", "sữa", "bánh")
+    healthy_kw = ("spinach", "lettuce", "kale", "greens", "avocado", "carrot", "tomato", "broccoli", "cucumber", "celery", "pepper", "mushroom", "tofu", "berry", "apple", "orange", "yogurt", "salmon", "salad", "rau", "cải")
+
+    scored = []
+    for idx, r in enumerate(rows):
+        name = str(r["name"] or "").lower()
+        loc = str(r["location"] or "").lower()
+        exp = str(r["expiry"] or "")
+        kind = str(r["kind"] or "raw").lower()
+        score = 0.0
+        # Direct token matches
+        for tok in tokens:
+            if tok in name:
+                score += 6.0
+            elif tok == loc:
+                score += 4.0
+        # Expiry urgency factor
+        days = None
+        if len(exp) == 10:
+            try:
+                days = (date.fromisoformat(exp) - date.fromisoformat(today_s)).days
+            except ValueError:
+                days = None
+        if days is not None:
+            if days <= 0:
+                score += 12.0 if want_expiring else 2.5
+            elif days <= 3:
+                score += 9.0 if want_expiring else 2.0
+            elif days <= 7:
+                score += 4.0 if want_expiring else 1.0
+        if want_protein and any(k in name for k in protein_kw):
+            score += 8.0
+        if want_breakfast and any(k in name for k in breakfast_kw):
+            score += 8.0
+        if want_quick and kind == "cooked":
+            score += 7.5
+        if want_healthy and (r["location"] == "Crisper" or any(k in name for k in healthy_kw)):
+            score += 7.0
+        if want_dinner and (any(k in name for k in protein_kw) or r["location"] == "Crisper" or kind == "cooked"):
+            score += 4.5
+        if want_freezer and r["location"] == "Freezer":
+            score += 8.0
+        scored.append((-score, exp or "9999-99-99", idx, r["id"]))
+    scored.sort()
+    ids = [x[3] for x in scored]
+    reason = f'Smart-ranked locally for "{prompt_text}"'
+    return ids, reason
 
 
 def _frequent_items(conn, pinned_names, limit=8):
@@ -735,10 +979,11 @@ PAGE = """<!doctype html>
   .swatches{display:flex;gap:8px;flex-wrap:wrap}
   .swatch{width:38px;height:38px;flex:0 0 38px;border-radius:50%;padding:0;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.25)}
   input[type=range]{flex:1}
-  .setting{padding:10px 0;border-bottom:1px solid var(--border)}
+  .setting{padding:12px 0;border-bottom:1px solid var(--border)}
   .setting:last-child{border-bottom:0}
+  .setting-body{padding:10px 0 14px}
   .setting h3{margin:0 0 6px;font-size:16px}
-  .setting p{margin:0 0 8px;color:var(--muted);font-size:14px}
+  .setting p{margin:0 0 10px;color:var(--muted);font-size:14px}
   header{background:var(--accent);color:#fff;padding:calc(12px + env(safe-area-inset-top)) 16px 14px}
   header h1{margin:0;font-size:22px}
   main{max-width:640px;margin:0 auto;padding:14px}
@@ -884,14 +1129,14 @@ PAGE = """<!doctype html>
   button.ghost{background:var(--soft);color:var(--accent-hi);border:1px solid color-mix(in srgb,var(--accent-hi) 65%,transparent)}
   .tabs button:not(.on){background:var(--soft);color:var(--accent-hi)}
 
-  :root{--bar:rgba(248,250,252,.82);--ghost-bg:rgba(15,23,42,.06);--ghost-border:rgba(15,23,42,.14);--ghost-text:#0f172a}
-  :root[data-theme="dark"]{--bar:rgba(15,23,42,.80);--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}
-  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bar:rgba(15,23,42,.80);--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}}
+  :root{--bar:rgba(248,250,252,.82);--pop:#ffffff;--ghost-bg:rgba(15,23,42,.06);--ghost-border:rgba(15,23,42,.14);--ghost-text:#0f172a}
+  :root[data-theme="dark"]{--bar:rgba(15,23,42,.80);--pop:#0f172a;--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bar:rgba(15,23,42,.80);--pop:#0f172a;--ghost-bg:rgba(255,255,255,.09);--ghost-border:rgba(255,255,255,.16);--ghost-text:#f1f5f9}}
   button.ghost{background:var(--ghost-bg)!important;color:var(--ghost-text)!important;border:1px solid var(--ghost-border)!important}
   .chip{background:var(--ghost-bg);color:var(--ghost-text);border:1px solid var(--ghost-border)}
   header{position:sticky;top:0;z-index:30;background:var(--bar);color:var(--text);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid var(--border);padding:calc(10px + env(safe-area-inset-top)) 16px 10px}
   .tabs{background:var(--bar);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-top:1px solid var(--border)}
-  .tabs button{background:transparent!important;color:var(--muted);border:0;border-radius:12px;padding:6px 4px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;font-weight:600;line-height:1.1}
+  .tabs button{background:transparent!important;color:var(--muted);border:0;border-radius:12px;padding:6px 2px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10.5px;font-weight:600;line-height:1.1;min-width:0}
   .tabs button .t-ico{font-size:20px;line-height:1;height:20px;display:inline-flex;align-items:center;justify-content:center}
   .tabs button.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent)}
   :root[data-theme="dark"] .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}
@@ -954,13 +1199,22 @@ PAGE = """<!doctype html>
   *{box-sizing:border-box}
   input,select,textarea{max-width:100%;min-width:0}
   .row>*{min-width:0}
-  .hdr-actions{display:flex;align-items:center;gap:6px}
-  #refresh-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
-    width:42px;height:42px;border-radius:12px;cursor:pointer;display:flex;
-    align-items:center;justify-content:center;padding:0}
-  .hdr-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
-    width:42px;height:42px;border-radius:12px;cursor:pointer;display:flex;
+  .hdr-brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .hdr-logo{width:40px;height:40px;flex:0 0 40px;border-radius:12px;background:var(--accent);
+    color:#fff;display:inline-flex;align-items:center;justify-content:center}
+  .hdr-title-col{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0}
+  .hdr-pill{display:inline-flex;align-items:center;border-radius:999px;
+    background:var(--ghost-bg);border:1px solid var(--ghost-border);overflow:hidden;flex:0 0 auto}
+  .hdr-pill .hdr-btn{background:transparent;border:0;border-right:1px solid var(--ghost-border);
+    color:var(--text);width:40px;height:38px;border-radius:0;cursor:pointer;display:inline-flex;
     align-items:center;justify-content:center;padding:0;font-size:17px;line-height:1}
+  .hdr-pill .hdr-btn:last-child{border-right:0}
+  #refresh-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
+    height:24px;padding:0 9px 0 7px;border-radius:999px;cursor:pointer;display:inline-flex;
+    align-items:center;gap:5px;font-size:11px;font-weight:600;line-height:1;white-space:nowrap}
+  .sync-dot{width:7px;height:7px;border-radius:50%;background:#22c55e;flex:0 0 7px;display:inline-block}
+  #theme-btn{color:#f59e0b}
+  :root[data-theme="light"] #theme-btn{color:var(--text)}
   #sound-btn.muted{opacity:.55}
   #doors-open{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);z-index:2;
     background:rgba(15,23,42,.85);border:2px solid rgba(255,255,255,.85);color:#fff;
@@ -1033,13 +1287,67 @@ PAGE = """<!doctype html>
   .voice-btn.listening{background:#dc2626;color:#fff;border-color:#dc2626}
   .voice-fill{flex:0 0 auto;font-size:14px;padding:0 14px;height:44px;white-space:nowrap}
   #voice-status{font-size:12px;color:var(--muted);margin:-4px 0 8px 2px;display:none}
-  .search-row{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .inv-toolbar{position:relative;display:flex;align-items:center;gap:8px;margin-bottom:10px}
   .search-wrap{position:relative;flex:1;min-width:0;display:flex;align-items:center}
-  .search-wrap #search{width:100%;height:44px;padding-right:38px;margin-bottom:0}
-  .search-clear{position:absolute;right:6px;width:30px;height:30px;padding:0;border-radius:999px;
-    background:var(--ghost-bg);color:var(--muted);border:0;font-size:13px;line-height:1;
+  .search-ico{position:absolute;left:13px;color:var(--muted);pointer-events:none;display:inline-flex;align-items:center}
+  .search-wrap #search{width:100%;height:44px;border-radius:999px;padding:0 74px 0 38px;margin-bottom:0;
+    font-size:15px;border:1px solid var(--ghost-border);background:var(--input)}
+  .search-clear{position:absolute;right:44px;width:26px;height:26px;padding:0;border-radius:999px;
+    background:var(--ghost-bg);color:var(--muted);border:0;font-size:12px;line-height:1;
     display:none;align-items:center;justify-content:center;cursor:pointer}
   .search-clear.on{display:inline-flex}
+  .search-wrap #search-voice-btn{position:absolute;right:5px;width:34px;height:34px;flex:0 0 34px;
+    border-radius:999px;padding:0}
+  .inv-ctl-pill{display:inline-flex;align-items:center;border-radius:999px;height:44px;
+    background:var(--card);border:1px solid var(--ghost-border);overflow:hidden;flex:0 0 auto}
+  .inv-ctl-pill button{width:42px;height:42px;padding:0;border:0;border-radius:0;
+    background:transparent;color:var(--text);display:inline-flex;align-items:center;
+    justify-content:center;cursor:pointer;border-right:1px solid var(--ghost-border)}
+  .inv-ctl-pill button:last-child{border-right:0}
+  .inv-ctl-pill button.on{background:var(--soft);color:var(--accent-hi)}
+  .search-suggest{position:absolute;left:0;right:0;top:50px;z-index:28;display:none;
+    background:var(--pop);border:1px solid var(--ghost-border);border-radius:16px;padding:10px 12px}
+  .search-suggest.open{display:block}
+  .ss-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .ss-lbl{font-size:11px;font-weight:800;letter-spacing:.04em;color:var(--muted);margin-right:2px}
+  .ss-chip{padding:6px 11px;border-radius:999px;font-size:13px;font-weight:600;min-height:32px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
+  .ss-chip.voice{background:var(--soft);color:var(--accent-hi);border-color:color-mix(in srgb,var(--accent-hi) 45%,transparent)}
+  .sort-popover{position:absolute;right:0;top:50px;width:min(360px,100%);z-index:29;display:none;
+    background:var(--pop);border:1px solid var(--ghost-border);border-radius:18px;padding:12px}
+  .sort-popover.open{display:block}
+  .ai-sort-card{border-radius:14px;padding:11px;margin-bottom:12px;
+    border:1.5px solid #6366f1;
+    background:linear-gradient(135deg,rgba(99,102,241,.13),rgba(6,182,212,.13))}
+  .ai-sort-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  .ai-sort-title{font-size:14px;font-weight:800;color:var(--text);display:inline-flex;align-items:center;gap:5px}
+  .ai-badge{font-size:10px;font-weight:800;letter-spacing:.05em;padding:2px 8px;border-radius:999px;
+    color:#fff;background:linear-gradient(90deg,#6366f1,#06b6d4)}
+  .ai-sort-row{display:flex;gap:6px;align-items:center}
+  .ai-sort-row input{flex:1;min-width:0;height:38px;border-radius:999px;font-size:13px;padding:0 12px;
+    border:1px solid rgba(99,102,241,.45);background:var(--input);color:var(--text)}
+  .ai-go-btn{height:38px;padding:0 14px;border-radius:999px;font-size:13px;font-weight:700;
+    color:#fff;border:0;background:linear-gradient(135deg,#6366f1,#06b6d4);flex:0 0 auto}
+  .ai-presets{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .ai-preset{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;
+    background:var(--input);color:#4338ca;border:1px solid rgba(99,102,241,.28);cursor:pointer}
+  :root[data-theme="dark"] .ai-preset{color:#c7d2fe;background:rgba(15,23,42,.72);border-color:rgba(129,140,248,.38)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ai-preset{color:#c7d2fe;background:rgba(15,23,42,.72);border-color:rgba(129,140,248,.38)}}
+  .sp-sec{margin-bottom:10px}
+  .sp-lbl{font-size:11px;font-weight:800;letter-spacing:.05em;color:var(--muted);margin-bottom:6px;text-transform:uppercase}
+  .sp-pills{display:flex;flex-wrap:wrap;gap:6px}
+  .sp-pill{padding:6px 11px;border-radius:999px;font-size:12.5px;font-weight:600;min-height:32px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
+  .sp-pill.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .sp-foot{display:flex;align-items:center;justify-content:space-between;padding-top:9px;
+    border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)}
+  .sp-reset{background:transparent;border:0;color:var(--accent-hi);font-size:12.5px;font-weight:700;padding:4px 6px}
+  .ai-active-bar{display:none;align-items:center;justify-content:space-between;gap:8px;
+    padding:8px 12px;border-radius:12px;margin-bottom:10px;font-size:12.5px;font-weight:600;
+    background:linear-gradient(135deg,rgba(99,102,241,.14),rgba(6,182,212,.14));
+    border:1px solid rgba(99,102,241,.42);color:var(--text)}
+  .ai-active-bar.on{display:flex}
+  .ai-active-bar button{padding:4px 10px;font-size:12px;border-radius:999px;flex:0 0 auto}
   .draft-flash{background:color-mix(in srgb,var(--accent) 16%,var(--input))!important;
     border-color:var(--accent)!important;transition:background .3s ease,border-color .3s ease}
   #door-hud{position:absolute;left:50%;top:calc(14px + env(safe-area-inset-top));transform:translateX(-50%);z-index:2;
@@ -1121,14 +1429,37 @@ PAGE = """<!doctype html>
   .fzone-bar{display:flex;align-items:center;gap:6px}
   .fzone-head{flex:1;display:flex;align-items:center;justify-content:space-between;
     background:transparent;border:0;padding:4px 4px 6px;font-size:14px;font-weight:800;
-    letter-spacing:-0.015em;color:var(--text);cursor:pointer;text-align:left}
-  .fzone-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;
-    padding:0 6px;border-radius:999px;font-size:11px;font-weight:700;margin-left:6px;
+    letter-spacing:-0.015em;color:var(--text);cursor:pointer;text-align:left;min-width:0}
+  .fzone-title{display:inline-flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+  .fzone-ico{width:28px;height:28px;flex:0 0 28px;border-radius:9px;display:inline-flex;
+    align-items:center;justify-content:center;font-size:15px;line-height:1;
+    background:rgba(59,130,246,.16)}
+  .fzone-freezer .fzone-ico{background:rgba(14,165,233,.20)}
+  .fzone-crisper .fzone-ico{background:rgba(34,197,94,.20)}
+  .fzone-door .fzone-ico{background:rgba(139,92,246,.20)}
+  .fzone-legacy .fzone-ico{background:rgba(245,158,11,.20)}
+  .fzone-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;
+    padding:0 6px;border-radius:999px;font-size:11px;font-weight:700;
     background:var(--ghost-bg);color:var(--text);font-variant-numeric:tabular-nums}
-  .fzone-tag{font-size:11px;font-weight:600;color:var(--muted);margin-left:6px}
-  .fzone-add{width:30px;height:30px;flex:0 0 30px;padding:0;border-radius:9px;
+  .fzone-tag{font-size:11.5px;font-weight:600;color:var(--muted)}
+  .fzone-hint{font-size:11px;font-weight:500;color:var(--muted);margin-left:auto;margin-right:6px;white-space:nowrap}
+  .fzone-add{width:30px;height:30px;flex:0 0 30px;padding:0;border-radius:999px;
     background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
     font-size:16px;font-weight:700;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+  .list-stack{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+  .list-row{display:flex;align-items:center;gap:10px;padding:10px 11px;border-radius:14px;
+    background:var(--card);border:1px solid var(--border);cursor:pointer;
+    transition:transform .14s ease,opacity .18s ease,border-color .15s ease}
+  .list-row:active{transform:scale(.98)}
+  .list-row.cooked{background:rgba(249,115,22,.10);border-color:rgba(234,88,12,.42)}
+  .list-row.expired-item{border:2px solid #dc2626;background:rgba(220,38,38,.12)}
+  .list-row.item-leave{opacity:0;transform:translateX(20px);pointer-events:none}
+  .list-row .lr-grow{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+  .list-row .lr-name{font-size:15px;font-weight:700;line-height:1.22;color:var(--text);overflow-wrap:anywhere}
+  .list-row .st-exp-pill{font-size:11.5px;padding:2px 9px}
+  .list-detail-card{display:flex;gap:10px;align-items:stretch}
+  .list-detail-card>.shelf-tray{grid-column:auto;flex:1;width:100%}
+  .list-detail-card .ld-thumb{display:flex;align-items:flex-start;padding-top:2px}
   .drawer-grip{width:54px;height:5px;border-radius:999px;margin:0 auto 6px;
     background:rgba(100,116,139,.35)}
   .shelf-block{margin-top:6px}
@@ -1166,30 +1497,139 @@ PAGE = """<!doctype html>
   .shelf-item .si-exp.expired{background:#dc2626;color:#fff}
   .shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;padding:0 2px}
   .shelf-spotlight>.shelf-item{height:100%;justify-content:center;gap:6px}
-  .shelf-tray{grid-column:2 / -1;height:100%;margin:0;padding:10px;border-radius:12px;background:var(--input);
-    border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:7px;min-width:0;
+  .shelf-tray{grid-column:2 / -1;height:100%;margin:0;padding:9px 11px;border-radius:14px;background:var(--input);
+    border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:6px;min-width:0;
     transition:opacity .15s ease,transform .15s ease}
-  .shelf-tray .st-head{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}
-  .shelf-tray .st-name{font-size:15px;font-weight:700;line-height:1.25;overflow-wrap:anywhere;flex:1;min-width:0}
-  .shelf-tray .st-close{width:26px;height:26px;flex:0 0 26px;padding:0;border-radius:999px;
-    background:var(--ghost-bg);color:var(--muted);border:0;font-size:14px;line-height:1;
+  .shelf-tray .st-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+  .shelf-tray .st-head-main{display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1}
+  .shelf-tray .st-title-col{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+  .shelf-tray .st-name{font-size:15.5px;font-weight:800;line-height:1.2;overflow-wrap:anywhere}
+  .shelf-tray .st-head-btns{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
+  .shelf-tray .st-ico-btn,.shelf-tray .st-close{width:28px;height:28px;flex:0 0 28px;padding:0;border-radius:999px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);font-size:14px;line-height:1;
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
-  .shelf-tray .st-exp{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12px;line-height:1.3}
-  .shelf-tray .st-exp .exp-pill{font-size:12px;padding:2px 8px}
-  .shelf-tray .st-date{color:var(--muted);font-size:12px;font-weight:600;white-space:nowrap}
-  .shelf-tray .st-qty{display:flex;align-items:center;gap:6px}
-  .shelf-tray .qtybtn{width:34px;height:34px;flex:0 0 34px;font-size:18px;border-radius:9px}
-  .shelf-tray .qty{min-width:44px;font-size:14px}
-  .shelf-tray .st-acts{display:flex;gap:11px 10px;flex-wrap:wrap;align-items:center;padding-top:6px}
-  .shelf-tray .st-acts button:not(.info-btn){font-size:12px;padding:6px 10px;min-height:32px;border-radius:9px}
-  .shelf-tray .info-pair{position:relative;display:inline-flex;align-items:center;margin-right:4px}
-  .shelf-tray .info-pair>button:not(.info-btn){padding-right:16px}
-  .shelf-tray .info-pair .info-btn{position:absolute;top:-7px;right:-7px;width:20px;height:20px;
-    flex:0 0 20px;font-size:11px;z-index:2}
-  .shelf-tray .move-btn{font-size:11px!important;padding:4px 8px!important;min-height:28px}
+  .shelf-tray .st-close{color:var(--muted)}
+  .shelf-tray .st-exp{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;font-size:12px;line-height:1.25}
+  .shelf-tray .st-exp-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+    font-size:12px;font-weight:700;background:#e0f2fe;color:#075985;border:1px solid rgba(2,132,199,.28)}
+  .shelf-tray .st-exp-pill.soon{background:#fff7ed;color:#b45309;border-color:rgba(245,158,11,.45)}
+  .shelf-tray .st-exp-pill.expired{background:#fef2f2;color:#b91c1c;border-color:rgba(220,38,38,.45)}
+  .shelf-tray .st-exp-pill.none{background:var(--ghost-bg);color:var(--muted);border-color:var(--ghost-border)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
+  }
+  .st-added-wrap{position:relative;display:inline-flex;align-items:center}
+  .st-added-btn{background:transparent;border:0;padding:1px 0;color:var(--muted);font-size:12px;font-weight:600;
+    display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+  .st-added-btn span{text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px}
+  .st-added-pop{display:none;position:absolute;left:0;top:calc(100% + 4px);z-index:12;white-space:nowrap;
+    padding:6px 11px;border-radius:10px;background:var(--pop);color:var(--text);
+    border:1px solid var(--ghost-border);font-size:12.5px;font-weight:500}
+  .st-added-wrap.open .st-added-pop,.st-added-wrap:hover .st-added-pop{display:block}
+  .st-mid-row{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;flex-wrap:wrap}
+  .st-mid-right{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
+  .st-plan-wrap{position:relative;display:inline-flex}
+  .st-plan-btn{height:32px;padding:0 11px;border-radius:999px;font-size:12.5px;font-weight:600;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
+    display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}
+  .st-plan-btn.planned{background:rgba(234,179,8,.18);color:#a16207;border-color:rgba(234,179,8,.55)}
+  :root[data-theme="dark"] .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}}
+  .st-plan-pop{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:16;width:226px;
+    padding:10px;border-radius:12px;background:var(--pop);border:1px solid rgba(234,179,8,.55);
+    flex-direction:column;gap:8px}
+  .st-plan-wrap.open .st-plan-pop{display:flex}
+  .st-plan-pop-lbl{font-size:12px;font-weight:700;color:var(--text)}
+  .st-plan-pop-row{display:flex;align-items:center;gap:6px}
+  .st-plan-pop input{width:76px;height:34px;font-size:14px;padding:4px 8px;border-radius:8px}
+  .st-plan-pop-unit{font-size:12px;color:var(--muted);font-weight:600}
+  .st-plan-pop-acts{display:flex;gap:6px;align-items:center;justify-content:flex-end}
+  .st-plan-pop-acts button{font-size:12px;padding:5px 10px;border-radius:999px;min-height:28px}
+  .qty-plan-num{color:#b45309;font-weight:800}
+  :root[data-theme="dark"] .qty-plan-num{color:#fde047}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .qty-plan-num{color:#fde047}}
+  .ie-form{display:flex;flex-direction:column;gap:7px}
+  .ie-row{display:flex;gap:6px;flex-wrap:wrap}
+  .ie-field{display:flex;flex-direction:column;gap:3px;flex:1;min-width:92px}
+  .ie-field label{font-size:11px;font-weight:700;color:var(--muted);padding-left:2px}
+  .ie-form input,.ie-form select{height:38px;font-size:14px;padding:6px 10px;border-radius:10px;
+    border:1px solid var(--ghost-border);background:var(--input);color:var(--text);width:100%;box-sizing:border-box}
+  .ie-chips{display:flex;gap:5px;flex-wrap:wrap}
+  .ie-chips button{font-size:11.5px;padding:4px 9px;min-height:26px;border-radius:999px}
+  .ie-tools{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .ie-tools button{font-size:12px;padding:5px 10px;min-height:28px;border-radius:999px}
+  .ie-acts{display:flex;gap:8px;align-items:center;padding-top:4px;border-top:1px solid var(--border)}
+  .ie-acts .ie-save{flex:1;border-radius:999px;font-size:13px;font-weight:700;min-height:34px;padding:6px 14px}
+  .ie-acts .ie-cancel{flex:0 0 auto;border-radius:999px;font-size:13px;font-weight:600;min-height:34px;padding:6px 14px}
+  .plan-note-wrap{position:relative;display:inline-flex;align-items:center;vertical-align:middle}
+  .plan-note-btn{width:22px;height:22px;flex:0 0 22px;padding:0;border-radius:999px;
+    background:rgba(234,179,8,.20);color:#a16207;border:1px solid rgba(234,179,8,.55);
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer;line-height:1}
+  :root[data-theme="dark"] .plan-note-btn{background:rgba(234,179,8,.18);color:#facc15;border-color:rgba(250,204,21,.52)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .plan-note-btn{background:rgba(234,179,8,.18);color:#facc15;border-color:rgba(250,204,21,.52)}}
+  .plan-note-pop{display:none;position:absolute;right:0;bottom:calc(100% + 6px);z-index:18;width:210px;
+    padding:7px 10px;border-radius:10px;background:var(--pop);color:var(--text);
+    border:1px solid rgba(234,179,8,.55);font-size:12px;font-weight:500;line-height:1.35;text-align:left;white-space:normal}
+  .plan-note-wrap.left-pop .plan-note-pop{left:0;right:auto}
+  .plan-note-wrap.open .plan-note-pop,.plan-note-wrap:hover .plan-note-pop{display:block}
+  .shelf-item .si-plan-note{position:absolute;top:4px;left:4px;z-index:3}
+  .lr-qty-col{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
+  .st-stepper{display:inline-flex;align-items:center;border-radius:999px;height:32px;
+    border:1px solid var(--ghost-border);background:var(--ghost-bg);overflow:hidden}
+  .st-stepper button{width:30px;height:30px;padding:0;border:0;border-radius:0;background:transparent;
+    color:var(--text);font-size:16px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+  .st-stepper .qty{padding:0 10px;min-width:44px;font-size:13px;font-weight:700;text-align:center;
+    border-left:1px solid var(--ghost-border);border-right:1px solid var(--ghost-border);line-height:30px}
+  .st-move-wrap{position:relative;display:inline-flex}
+  .st-move-trigger{height:32px;padding:0 13px;border-radius:999px;font-size:12.5px;font-weight:600;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
+    display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+  .st-move-menu{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:14;min-width:144px;
+    padding:6px;border-radius:12px;background:var(--pop);border:1px solid var(--ghost-border);
+    flex-direction:column;gap:4px}
+  .st-move-wrap.open .st-move-menu{display:flex}
+  .st-move-opt{width:100%;text-align:left;padding:7px 10px;border-radius:8px;font-size:12.5px;font-weight:600;
+    background:transparent;color:var(--text);border:0;cursor:pointer}
+  .st-move-opt:hover{background:var(--ghost-bg)}
+  .st-div{border-top:1px solid var(--border);margin:0}
+  .shelf-tray .st-acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;width:100%}
+  .st-shop-btn{flex:1 1 140px;justify-content:center;background:#fff7e6;color:#92400e;border:1px solid #f59e0b;border-radius:999px;
+    font-size:12.5px;font-weight:700;padding:6px 12px;min-height:32px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  :root[data-theme="dark"] .st-shop-btn{background:rgba(245,158,11,.15);color:#fde68a;border-color:rgba(245,158,11,.5)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-shop-btn{background:rgba(245,158,11,.15);color:#fde68a;border-color:rgba(245,158,11,.5)}}
+  .st-used-btn{flex:0 0 auto;border-radius:999px;font-size:12.5px;font-weight:700;padding:6px 16px;min-height:32px;white-space:nowrap}
+  .st-toss-btn{background:#7f1d1d;color:#fff;border:0;border-radius:999px;font-size:12px;font-weight:700;padding:6px 12px;min-height:32px;white-space:nowrap}
   .move-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%}
   .move-row span{font-size:12px;font-weight:600;color:var(--muted)}
   .move-btn{font-size:12px!important;padding:6px 10px!important;border-radius:999px!important;min-height:32px}
+  .shop-sort-row{width:100%;margin-top:8px;padding:9px 10px;border-radius:12px;
+    background:var(--ghost-bg);border:1px solid var(--ghost-border);
+    display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .shop-sort-lbl{font-size:12px;font-weight:700;color:var(--muted);margin-right:2px}
+  .shop-zone-btn{padding:6px 10px;border-radius:999px;font-size:12.5px;font-weight:600;min-height:32px;
+    background:var(--input);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
+  .shop-zone-btn.rec{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .cp-card{padding:12px;border-radius:14px;border:1px solid var(--border);background:var(--input);
+    margin-bottom:10px;display:flex;flex-direction:column;gap:6px}
+  .cp-card:last-child{margin-bottom:0}
+  .cp-card.prio{border:2px solid #d97706;
+    background:linear-gradient(135deg,rgba(245,158,11,.14),rgba(251,191,36,.05))}
+  .cp-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+  .cp-title{font-size:16px;font-weight:800;line-height:1.25;color:var(--text)}
+  .cp-prio-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;
+    font-size:11px;font-weight:800;background:#f59e0b;color:#fff;white-space:nowrap;flex:0 0 auto}
+  .cp-tags{display:flex;flex-wrap:wrap;gap:5px}
+  .cp-tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;
+    background:var(--ghost-bg);color:var(--muted);border:1px solid var(--ghost-border)}
+  .cp-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;align-items:center}
+  .cp-acts button{font-size:12.5px;padding:6px 11px;border-radius:999px;min-height:32px}
+  .cp-prio-btn.on{background:#f59e0b!important;color:#fff!important;border-color:#f59e0b!important}
+  .cook-sec-title{font-size:16px;font-weight:800;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between;gap:8px}
   .empty-reset{margin-top:10px;font-size:14px;padding:8px 14px;border-radius:999px}
   .add-mode-seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;
     padding:4px;border-radius:14px;margin:0 0 12px;background:var(--card);border:1px solid var(--border)}
@@ -1200,8 +1640,12 @@ PAGE = """<!doctype html>
   .add-form .row{margin-top:10px}
   .add-form .row:first-child{margin-top:0}
   .add-form .field{min-width:0}
-  .add-form input,.add-form select{height:46px}
-  .add-form select{font-size:15px;padding:0 10px}
+  .add-form input,.add-form select{height:46px;font-size:16px;line-height:1.25;padding:10px 12px;
+    box-sizing:border-box;vertical-align:middle}
+  .add-form select{padding:10px 8px 10px 10px;white-space:nowrap;text-overflow:ellipsis}
+  .add-form .date-wrap{height:46px}
+  .add-form .date-wrap input[type="date"]{height:46px;font-size:16px;padding:10px 12px}
+  .add-form .date-wrap .date-ph{font-size:16px;left:12px}
   .add-exp-chips{margin-top:6px}
   .more-opt-wrap{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
   .more-opt-head{font-size:14px;color:var(--muted);padding:4px 2px}
@@ -1229,6 +1673,32 @@ PAGE = """<!doctype html>
   .quick-chip .qc-meta{font-size:11px;font-weight:700;opacity:.75;font-variant-numeric:tabular-nums}
   .quick-chip .x{color:#c92a2a;margin-left:2px;font-size:16px;line-height:1;padding:0 2px}
   .quick-empty{font-size:13px;color:var(--muted);padding:4px 2px}
+  .set-sublabel{font-size:13px;font-weight:700;color:var(--text);margin:12px 0 6px}
+  .dev-tools-card{border:1px dashed var(--ghost-border)}
+  .dev-tools-box{margin-top:8px;padding-top:6px;border-top:1px solid var(--border)}
+  .note-item{display:flex;align-items:flex-start;gap:8px;padding:9px 0;border-bottom:1px solid var(--border)}
+  .note-item:last-child{border-bottom:0}
+  .note-text{font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+  .note-meta{font-size:11px;color:var(--muted);margin-top:2px;font-variant-numeric:tabular-nums}
+  .log-list{max-height:300px;overflow:auto;margin-top:8px;border:1px solid var(--border);border-radius:10px;padding:0 8px}
+  .log-row{padding:8px 0;border-bottom:1px solid var(--border);font-size:12px;line-height:1.35}
+  .log-row:last-child{border-bottom:0}
+  .log-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .log-st{display:inline-block;padding:1px 6px;border-radius:6px;font-weight:700;font-size:11px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+  .log-st.ok{background:rgba(34,197,94,.16);color:#15803d}
+  .log-st.warn{background:rgba(245,158,11,.18);color:#b45309}
+  .log-st.err{background:rgba(220,38,38,.16);color:#b91c1c}
+  :root[data-theme="dark"] .log-st.ok{color:#86efac}
+  :root[data-theme="dark"] .log-st.warn{color:#fcd34d}
+  :root[data-theme="dark"] .log-st.err{color:#fca5a5}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) .log-st.ok{color:#86efac}
+    :root:not([data-theme="light"]) .log-st.warn{color:#fcd34d}
+    :root:not([data-theme="light"]) .log-st.err{color:#fca5a5}
+  }
+  .log-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);overflow-wrap:anywhere}
+  .log-meta{color:var(--muted);font-size:11px;margin-top:2px;font-variant-numeric:tabular-nums}
   @media (prefers-reduced-motion:reduce){
     .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray{transition:none}
     #door-hud:active,#door-note:active,.shelf-item:active{transform:none}
@@ -1238,28 +1708,39 @@ PAGE = """<!doctype html>
 <div id="vapor" aria-hidden="true"><span class="wisp w1"></span><span class="wisp w2"></span><span class="wisp w3"></span></div>
 <div id="doors"><div class="glow"></div><button type="button" id="door-hud" onclick="toggleTempUnit(event)" aria-label="Fridge temperature and status, tap to switch Fahrenheit or Celsius" aria-live="polite"><div class="dh-temp"><span class="dh-dot" aria-hidden="true"></span><span id="door-hud-temp">38°F · 0°F</span></div><div class="dh-meta" id="door-hud-meta">My Fridge</div><div id="door-hud-alert"></div></button><button id="doors-open" onclick="openDoors()">🧊 Open</button><button type="button" id="door-note" onclick="editDoorNote(event)" aria-label="Edit fridge door sticky note"><span class="dn-lbl">📝 Door Note</span><span id="door-note-text">Tap to leave a note…</span></button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
 <header style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-<h1 style="white-space:nowrap;font-size:20px">🧊 My Fridge</h1>
-<div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px">
-<div class="hdr-actions">
-<button id="sound-btn" class="hdr-btn" type="button" onclick="toggleSound()" aria-label="Mute sound effects" title="Sound">
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
-</button>
-<button id="close-door-btn" class="hdr-btn" type="button" onclick="closeDoors()" aria-label="Close fridge" title="Close fridge">
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg>
-</button>
-<button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh">
-<svg id="refresh-icon" width="20" height="20" viewBox="0 0 24 24" fill="none"
-  stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+<div class="hdr-brand">
+<span class="hdr-logo" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg></span>
+<div class="hdr-title-col">
+<h1 style="white-space:nowrap;font-size:19px;line-height:1.1">My Fridge</h1>
+<button id="refresh-btn" type="button" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh">
+<span class="sync-dot" aria-hidden="true"></span>
+<span id="last-updated">Synced</span>
+<svg id="refresh-icon" width="12" height="12" viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
 </button>
 </div>
-<span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
+</div>
+<div class="hdr-pill">
+<button id="close-door-btn" class="hdr-btn" type="button" onclick="closeDoors()" aria-label="Close fridge" title="Close fridge">
+<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M13 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M4 5a2 2 0 0 1 2-2h7v18H6a2 2 0 0 1-2-2V5Z"/><circle cx="10" cy="12" r="1"/></svg>
+</button>
+<button id="sound-btn" class="hdr-btn" type="button" onclick="toggleSound()" aria-label="Mute sound effects" title="Sound">
+<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
+</button>
+<button id="theme-btn" class="hdr-btn" type="button" onclick="toggleThemeQuick()" aria-label="Switch light or dark theme" title="Switch theme">
+<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+</button>
+</div>
+</header>
 <main>
   <div class="tabs">
-    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg></span><span class="t-label">Inventory (<span id="itemcount">0</span>)</span></button>
+    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg></span><span class="t-label">Fridge (<span id="itemcount">0</span>)</span></button>
     <button id="tab-add" onclick="show('add')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg></span><span class="t-label">Add</span></button>
+    <button id="tab-cook" onclick="show('cook')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 13.87A4 4 0 0 1 7.41 6a5.11 5.11 0 0 1 1.05-1.54 5 5 0 0 1 7.08 0A5.11 5.11 0 0 1 16.59 6 4 4 0 0 1 18 13.87V21H6Z"/><line x1="6" y1="17" x2="18" y2="17"/></svg></span><span class="t-label">Cook (<span id="cookcount">0</span>)</span></button>
     <button id="tab-shop" onclick="show('shop')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.4 11.2a2 2 0 0 0 2 1.6h8.2a2 2 0 0 0 2-1.5L21 7H6"/></svg></span><span class="t-label">Shop (<span id="shopcount">0</span>)</span></button>
     <button id="tab-set" onclick="show('set')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="t-label">Settings</span></button>
   </div>
@@ -1325,14 +1806,14 @@ PAGE = """<!doctype html>
         </select></div>
       </div>
       <div class="row">
-        <div class="field" style="flex:0.9"><label for="location">Location</label>
+        <div class="field" style="flex:1.05"><label for="location">Location</label>
         <select id="location">
           <option value="Fridge">🧊 Fridge</option>
           <option value="Freezer">❄️ Freezer</option>
           <option value="Crisper">🥬 Crisper</option>
           <option value="Door">🚪 Door</option>
         </select></div>
-        <div class="field" style="flex:1.35"><label for="kind">Prep</label>
+        <div class="field" style="flex:1.25"><label for="kind">Type</label>
         <select id="kind" aria-label="Fresh or cooked leftover">
           <option value="raw">🥕 Fresh</option>
           <option value="cooked">🍱 Cooked / Leftover</option>
@@ -1357,6 +1838,7 @@ PAGE = """<!doctype html>
       <div id="more-opt-box" class="more-opt-box" style="display:none">
         <div class="chips has-tips">
           <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="document.getElementById('item-photo').click()">📷 Icon photo</button><button type="button" class="info-btn" data-tip="iconPhoto" aria-label="Info: Icon photo">i</button></span>
+          <span class="info-pair" id="edit-genicon-wrap" style="display:none"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="genIconEditing(this)">🎨 Generate icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
           <span class="info-pair"><button type="button" class="chip" style="font-size:13px;padding:6px 10px" onclick="savePreset()">★ Save quick-add</button><button type="button" class="info-btn" data-tip="savePreset" aria-label="Info: Save quick-add">i</button></span>
           <span id="photo-state" style="font-size:13px;color:var(--muted)"></span>
           <button type="button" class="chip clear" id="canceledit" style="display:none" onclick="cancelEdit()">Cancel edit</button>
@@ -1438,43 +1920,93 @@ PAGE = """<!doctype html>
   </div>
   </div>
   <div id="sub-items">
-  <div class="search-row">
+  <div class="inv-toolbar" id="inv-toolbar">
     <div class="search-wrap">
-      <input id="search" placeholder="Search items…" oninput="syncSearchClear();debouncedRender()">
+      <span class="search-ico" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+      <input id="search" placeholder="Try 'avocado', 'chicken', or 'expired'…" autocomplete="off" onfocus="openSearchSuggest()" oninput="syncSearchClear();debouncedRender()">
       <button type="button" id="search-clear" class="search-clear" onclick="clearSearch()" aria-label="Clear search" title="Clear search">✕</button>
-    </div>
-    <button type="button" id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" aria-label="Voice search" title="Voice search">
-      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
-    </button>
-  </div>
-  <div class="row" style="margin:8px 0">
-    <select id="filter-loc" onchange="render()" aria-label="Filter by compartment">
-      <option value="">All zones</option>
-      <option value="Freezer">❄️ Freezer</option>
-      <option value="Fridge">🧊 Fridge</option>
-      <option value="Crisper">🥬 Crisper</option>
-      <option value="Door">🚪 Door</option>
-      <option value="cooked">🍱 Leftovers only</option>
-    </select>
-    <select id="sort-by" onchange="render()" aria-label="Sort items">
-      <option value="expiry">Sort: expiry</option>
-      <option value="name">Sort: name</option>
-      <option value="recent">Sort: recently added</option>
-    </select>
-  </div>
-  <div class="view-seg" role="tablist" aria-label="Inventory view">
-    <button type="button" id="view-btn-fridge" class="on" role="tab" aria-selected="true" onclick="setInvView('fridge')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg>Fridge View</button>
-    <button type="button" id="view-btn-list" role="tab" aria-selected="false" onclick="setInvView('list')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>List View</button>
-  </div>
-  <div class="card cook-card">
-    <div class="expand-row">
-      <button class="expand-head" id="cook-head" aria-expanded="false"
-        aria-controls="cook-box" onclick="toggleCook()">
-        <span>🍳 Cook from what we have</span><span class="chevron">▶</span>
+      <button type="button" id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" aria-label="Voice search" title="Voice search">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
       </button>
-      <button type="button" class="info-btn" data-tip="cook" aria-label="Info: Cook from what we have">i</button>
     </div>
-    <div id="cook-box" style="display:none;margin-top:10px">
+    <div class="inv-ctl-pill">
+      <button type="button" id="sort-menu-btn" onclick="toggleSortMenu(event)" aria-expanded="false" aria-controls="sort-popover" aria-label="Sort and filter" title="Sort &amp; Filter">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/></svg>
+      </button>
+      <button type="button" id="view-toggle-btn" onclick="toggleInvView()" aria-label="Switch between Fridge View and List View" title="Switch view">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+      </button>
+    </div>
+    <div id="search-suggest" class="search-suggest" role="region" aria-label="Search suggestions"></div>
+    <div id="sort-popover" class="sort-popover" role="dialog" aria-label="Sort and filter items">
+      <div class="ai-sort-card">
+        <div class="ai-sort-head">
+          <span class="ai-sort-title">✦ AI Sort</span>
+          <span class="ai-badge">PROMPT</span>
+        </div>
+        <div class="ai-sort-row">
+          <input id="ai-sort-input" maxlength="200" placeholder="e.g., high protein dinner, use expiring…" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();runAiSort();}">
+          <button type="button" id="ai-sort-go" class="ai-go-btn" onclick="runAiSort()">Go</button>
+        </div>
+        <div class="ai-presets">
+          <button type="button" class="ai-preset" onclick="runAiSort('High protein dinner')">High protein dinner</button>
+          <button type="button" class="ai-preset" onclick="runAiSort('Quick breakfast')">Quick breakfast</button>
+          <button type="button" class="ai-preset" onclick="runAiSort('Use expiring first')">Use expiring first</button>
+        </div>
+      </div>
+      <div class="sp-sec">
+        <div class="sp-lbl">Standard Sort</div>
+        <div class="sp-pills" id="sp-sort-pills">
+          <button type="button" class="sp-pill on" data-sort="expiry" onclick="setSortBy('expiry')">Expiry soonest</button>
+          <button type="button" class="sp-pill" data-sort="name" onclick="setSortBy('name')">Name A–Z</button>
+          <button type="button" class="sp-pill" data-sort="recent" onclick="setSortBy('recent')">Recently added</button>
+        </div>
+      </div>
+      <div class="sp-sec">
+        <div class="sp-lbl">Filter</div>
+        <div class="sp-pills" id="sp-filter-pills">
+          <button type="button" class="sp-pill on" data-flt="all" onclick="setQuickFilter('all')">All</button>
+          <button type="button" class="sp-pill" data-flt="exp" onclick="setQuickFilter('exp')">Expired</button>
+          <button type="button" class="sp-pill" data-flt="soon" onclick="setQuickFilter('soon')">≤ 3d</button>
+          <button type="button" class="sp-pill" data-flt="cooked" onclick="setQuickFilter('cooked')">Leftovers</button>
+        </div>
+      </div>
+      <div class="sp-sec">
+        <div class="sp-lbl">Zone</div>
+        <div class="sp-pills" id="sp-zone-pills">
+          <button type="button" class="sp-pill on" data-zone="" onclick="setZoneFilter('')">All zones</button>
+          <button type="button" class="sp-pill" data-zone="Freezer" onclick="setZoneFilter('Freezer')">❄️ Freezer</button>
+          <button type="button" class="sp-pill" data-zone="Fridge" onclick="setZoneFilter('Fridge')">🧊 Fridge</button>
+          <button type="button" class="sp-pill" data-zone="Crisper" onclick="setZoneFilter('Crisper')">🥬 Crisper</button>
+          <button type="button" class="sp-pill" data-zone="Door" onclick="setZoneFilter('Door')">🚪 Door</button>
+        </div>
+      </div>
+      <div class="sp-foot">
+        <span id="sp-count">Showing <strong>0</strong> of 0</span>
+        <button type="button" class="sp-reset" onclick="resetFilters()">Default</button>
+      </div>
+    </div>
+  </div>
+  <div id="ai-sort-banner" class="ai-active-bar">
+    <span id="ai-sort-text"></span>
+    <button type="button" class="ghost" onclick="clearAiSort()">Reset</button>
+  </div>
+  <div class="card" id="list"></div>
+  </div>
+  </div>
+  <div id="view-cook" style="display:none">
+    <div class="card">
+      <div class="cook-sec-title">
+        <span>📋 Cook Plan</span>
+        <span id="cook-plan-meta" style="font-size:12px;font-weight:600;color:var(--muted)"></span>
+      </div>
+      <div id="cook-plan-list"></div>
+    </div>
+    <div class="card">
+      <div class="expand-row" style="margin-bottom:10px">
+        <div class="cook-sec-title" style="margin:0;flex:1"><span>🍳 Cook from what we have</span></div>
+        <button type="button" class="info-btn" data-tip="cook" aria-label="Info: Cook from what we have">i</button>
+      </div>
       <div class="row">
         <select id="cuisine" aria-label="Cuisine">
           <option value="any">Any cuisine</option><option>Vietnamese</option>
@@ -1482,20 +2014,39 @@ PAGE = """<!doctype html>
           <option>Thai</option><option>American</option><option>Italian</option>
           <option>Mexican</option>
         </select>
-        <button onclick="cookIdeas(this)">Suggest dishes</button>
+        <select id="cook-style" aria-label="Meal style">
+          <option value="any">Any meal style</option>
+          <option value="quick">⚡ Quick (&lt;20m)</option>
+          <option value="high-protein">💪 High-Protein</option>
+          <option value="one-pan">🍳 One-Pan</option>
+          <option value="healthy">🥗 Healthy / Light</option>
+          <option value="comfort">🍲 Comfort Food</option>
+          <option value="soup">🍜 Soup / Stew</option>
+          <option value="meal-prep">🍱 Meal Prep</option>
+        </select>
       </div>
       <div class="row" style="margin-top:8px">
+        <select id="cook-diet" aria-label="Diet preference">
+          <option value="none">No diet restriction</option>
+          <option value="low-carb">🥑 Low-Carb / Keto</option>
+          <option value="vegetarian">🥬 Vegetarian</option>
+          <option value="pescatarian">🐟 Pescatarian</option>
+          <option value="gluten-free">🌾 Gluten-Free</option>
+          <option value="dairy-free">🥛 Dairy-Free</option>
+          <option value="low-sodium">🧂 Low-Sodium</option>
+        </select>
         <select id="cook-mode" onchange="renderCookPick()" aria-label="Ingredients">
           <option value="all">Use all ingredients</option>
           <option value="select">Select ingredients…</option>
         </select>
       </div>
+      <div class="row" style="margin-top:10px">
+        <button type="button" onclick="cookIdeas(this)">Suggest dishes</button>
+        <button type="button" id="cook-clear-btn" class="ghost" style="display:none;flex:0 0 auto" onclick="clearCook()">Clear</button>
+      </div>
       <div id="cook-pick" style="display:none;margin-top:8px;max-height:220px;overflow:auto"></div>
       <div id="cook-result" style="margin-top:10px"></div>
     </div>
-  </div>
-  <div class="card" id="list"></div>
-  </div>
   </div>
   <div id="view-shop" style="display:none">
     <div class="card">
@@ -1510,60 +2061,36 @@ PAGE = """<!doctype html>
   <div id="view-set" style="display:none">
     <div class="card">
       <div class="setting">
-        <h3>Background photo</h3>
-        <p>Pick a photo; it is resized on your phone before upload and scaled to cover the screen.</p>
+        <h3>🌗 Appearance</h3>
+        <p>Light, dark, or follow your phone. Saved on this device.</p>
+        <div>
+          <select id="theme-sel" onchange="setTheme(this.value)" aria-label="Appearance">
+            <option value="system">System</option><option value="light">Light</option>
+            <option value="dark">Dark</option></select>
+        </div>
+        <div class="set-sublabel">Accent color</div>
+        <div class="swatches" id="swatches"></div>
+      </div>
+      <div class="setting">
+        <h3>🖼️ Photos &amp; Door Magnets</h3>
+        <p>Pick a background photo; resized on your phone before upload.</p>
         <div class="row">
           <button onclick="document.getElementById('bgfile').click()">Upload photo</button>
           <button class="ghost" onclick="removeBg()">Remove</button>
         </div>
         <input id="bgfile" type="file" accept="image/*" style="display:none" onchange="uploadBg(this)">
-        <p style="margin:10px 0 4px">🧲 Door magnet photos (tap to set or replace):</p>
+        <div class="set-sublabel">Background dim</div>
+        <div class="row"><input id="dim" type="range" min="0" max="90" value="55" oninput="setDim(this.value,true)" aria-label="Background dim"></div>
+        <div class="set-sublabel">🧲 Door magnet photos (tap to set or replace)</div>
         <div class="magnet-grid" id="magnet-slots"></div>
       </div>
       <div class="setting">
-        <h3>Background dim</h3>
-        <p>Higher keeps text easier to read over busy photos.</p>
-        <div class="row"><input id="dim" type="range" min="0" max="90" value="55" oninput="setDim(this.value,true)"></div>
-      </div>
-      <div class="setting">
-        <h3>Accent color</h3>
-        <div class="swatches" id="swatches"></div>
-      </div>
-      <div class="setting">
-        <h3>Your data</h3>
-        <p>Export the inventory as a spreadsheet file, or download a full backup.
-        Auto-backup runs daily on the Pi (keeps 14 days). Last: <span id="last-backup">—</span></p>
-        <div class="row">
-          <button class="ghost" onclick="downloadFile('/api/export.csv','fridge-inventory.csv')">Export CSV</button>
-          <button class="ghost" onclick="downloadFile('/api/backup.db','fridge-backup.db')">Backup database</button>
-        </div>
-      </div>
-      <div class="setting">
-        <h3>Expiry notifications</h3>
+        <h3>🔔 Expiry notifications</h3>
         <p id="push-status">Daily alert when items expire within 2 days. On iPhone, open this app from its Home Screen icon first.</p>
         <div class="row">
           <button onclick="enablePush()">Enable notifications</button>
           <button class="ghost" onclick="testPush()">Send test</button>
         </div>
-      </div>
-      <div class="setting">
-        <h3>🌗 Appearance</h3>
-        <p>Light, dark, or follow your phone. Saved on this device.</p>
-        <select id="theme-sel" onchange="setTheme(this.value)" aria-label="Appearance">
-          <option value="system">System</option><option value="light">Light</option>
-          <option value="dark">Dark</option></select>
-      </div>
-      <div class="setting">
-        <h3>Time zone</h3>
-        <p style="color:var(--muted);font-size:14px;margin:0 0 8px">Used for expiry dates and the 8 a.m. reminder. Server time now: <span id="server-time">…</span></p>
-        <select id="timezone" onchange="saveSetting('timezone',this.value);setTimeout(load,300)">
-          <option value="America/Los_Angeles">Los Angeles (Pacific)</option>
-          <option value="America/Denver">Denver (Mountain)</option>
-          <option value="America/Chicago">Chicago (Central)</option>
-          <option value="America/New_York">New York (Eastern)</option>
-          <option value="Asia/Ho_Chi_Minh">Ho Chi Minh City</option>
-          <option value="UTC">UTC</option>
-        </select>
       </div>
       <div class="setting">
         <h3>⭐ Staples (auto shopping list)</h3>
@@ -1576,65 +2103,141 @@ PAGE = """<!doctype html>
         <div id="staple-list" style="margin-top:8px"></div>
       </div>
       <div class="setting">
-        <button class="expand-head" id="hist-head" aria-expanded="false"
-          aria-controls="hist-box" onclick="toggleHist()" style="font-size:16px">
-          <span>📊 Consumption history</span><span class="chevron">▶</span>
+        <button class="expand-head" id="notes-head" aria-expanded="false"
+          aria-controls="notes-box" onclick="toggleNotes()" style="font-size:16px">
+          <span>📝 Feedback &amp; Notes</span><span class="chevron">▶</span>
         </button>
-        <div id="hist-box" style="display:none;margin-top:8px">
-          <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
+        <div id="notes-box" style="display:none;margin-top:8px">
+          <p style="color:var(--muted);font-size:14px;margin:0 0 8px">Jot down household notes, feature ideas, or bugs to fix later. Saved on your Pi.</p>
           <div class="row">
-            <div class="field"><label for="hist-from">From</label><input type="date" id="hist-from" aria-label="From date"></div>
-            <div class="field"><label for="hist-to">To</label><input type="date" id="hist-to" aria-label="To date"></div>
+            <input id="note-author" placeholder="Your name (optional)" maxlength="40" autocomplete="off" style="flex:1 0 100%;font-size:15px;padding:9px 10px">
           </div>
           <div class="row" style="margin-top:8px">
-            <select id="hist-reason" aria-label="Reason filter" style="flex:1">
-              <option value="">All reasons</option>
-              <option value="used_up">Used up</option>
-              <option value="zero">Qty to zero</option>
-              <option value="manual">Removed manually</option>
-              <option value="expired">☠️ Expired / tossed</option>
-            </select>
-            <select id="hist-wasted" aria-label="Wasted filter" style="flex:1">
-              <option value="">Wasted: all</option>
-              <option value="1">Wasted only</option>
-              <option value="0">Not wasted</option>
-            </select>
+            <textarea id="note-text" rows="2" maxlength="1000" placeholder="Write a note or feedback…" style="width:100%;box-sizing:border-box;font-size:15px;padding:10px;border-radius:10px;border:1px solid #cbd5e1;background:var(--input);color:var(--text)"></textarea>
           </div>
           <div class="row" style="margin-top:8px">
-            <select id="hist-sort" aria-label="Sort" style="flex:1 0 100%">
-              <option value="removed_desc">Newest first</option>
-              <option value="removed_asc">Oldest first</option>
-              <option value="name">Name A–Z</option>
-              <option value="canonical">Item group</option>
-              <option value="qty_desc">Quantity high–low</option>
-            </select>
+            <button type="button" onclick="addNote()">Save note</button>
           </div>
-          <div class="row" style="margin-top:8px">
-            <button class="ghost" onclick="previewHist()">👁 Preview</button>
-            <button onclick="exportHist()">⬇ Export Excel (.xlsx)</button>
-          </div>
-          <p id="hist-preview-note" style="color:var(--muted);font-size:13px;margin:8px 0 0"></p>
-          <div id="hist-list" style="font-size:14px"></div>
+          <div id="notes-list" style="margin-top:8px"></div>
         </div>
       </div>
-      <div class="setting">
-        <h3>Change password</h3>
-        <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
-        <div class="row">
-          <input id="pw-cur" type="password" placeholder="Current password" autocomplete="current-password" style="flex:1 0 100%">
-          <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password" style="flex:1 0 100%">
-          <button onclick="changePw()" style="flex:1 0 100%">Change password</button>
-        </div>
-      </div>
-      <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 4px">Barcode data: Open Food Facts (ODbL).</p>
-      <p style="color:var(--muted);font-size:12px;text-align:center;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
     </div>
+    <div class="card dev-tools-card">
+      <button type="button" class="expand-head" id="dev-tools-head" aria-expanded="false"
+        aria-controls="dev-tools-box" onclick="toggleDevTools()" style="font-size:16px">
+        <span>🛠️ Developer &amp; Admin Tools</span><span class="chevron">▶</span>
+      </button>
+      <div id="dev-tools-box" class="dev-tools-box" style="display:none">
+        <div class="setting">
+          <button class="expand-head" id="logs-head" aria-expanded="false"
+            aria-controls="logs-box" onclick="toggleApiLogs()" style="font-size:16px">
+            <span>📡 API Call Logs</span><span class="chevron">▶</span>
+          </button>
+          <div id="logs-box" style="display:none;margin-top:8px">
+            <p id="logs-summary" style="color:var(--muted);font-size:13px;margin:0 0 8px">Tracks who/what called the Pi API (last 200 calls; secrets are never logged).</p>
+            <div class="row">
+              <select id="log-actor" onchange="loadApiLogs()" aria-label="Filter by caller" style="flex:1">
+                <option value="">All callers</option>
+                <option value="Browser">Browser</option>
+                <option value="API Token">API Token</option>
+                <option value="Login">Login</option>
+                <option value="Unauthenticated">Unauthenticated</option>
+              </select>
+              <select id="log-status" onchange="loadApiLogs()" aria-label="Filter by status" style="flex:1">
+                <option value="">All statuses</option>
+                <option value="err">Errors (4xx/5xx)</option>
+              </select>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button type="button" class="ghost" onclick="loadApiLogs()">↻ Refresh</button>
+              <button type="button" class="danger" onclick="clearApiLogs()">Clear logs</button>
+            </div>
+            <div id="logs-list" class="log-list"></div>
+          </div>
+        </div>
+        <div class="setting">
+          <button class="expand-head" id="hist-head" aria-expanded="false"
+            aria-controls="hist-box" onclick="toggleHist()" style="font-size:16px">
+            <span>📊 Consumption history</span><span class="chevron">▶</span>
+          </button>
+          <div id="hist-box" style="display:none;margin-top:8px">
+            <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
+            <div class="row">
+              <div class="field"><label for="hist-from">From</label><input type="date" id="hist-from" aria-label="From date"></div>
+              <div class="field"><label for="hist-to">To</label><input type="date" id="hist-to" aria-label="To date"></div>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <select id="hist-reason" aria-label="Reason filter" style="flex:1">
+                <option value="">All reasons</option>
+                <option value="used_up">Used up</option>
+                <option value="zero">Qty to zero</option>
+                <option value="manual">Removed manually</option>
+                <option value="expired">☠️ Expired / tossed</option>
+              </select>
+              <select id="hist-wasted" aria-label="Wasted filter" style="flex:1">
+                <option value="">Wasted: all</option>
+                <option value="1">Wasted only</option>
+                <option value="0">Not wasted</option>
+              </select>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <select id="hist-sort" aria-label="Sort" style="flex:1 0 100%">
+                <option value="removed_desc">Newest first</option>
+                <option value="removed_asc">Oldest first</option>
+                <option value="name">Name A–Z</option>
+                <option value="canonical">Item group</option>
+                <option value="qty_desc">Quantity high–low</option>
+              </select>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="ghost" onclick="previewHist()">👁 Preview</button>
+              <button onclick="exportHist()">⬇ Export Excel (.xlsx)</button>
+            </div>
+            <p id="hist-preview-note" style="color:var(--muted);font-size:13px;margin:8px 0 0"></p>
+            <div id="hist-list" style="font-size:14px"></div>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>💾 Data &amp; backups</h3>
+          <p>Export the inventory as a spreadsheet file, or download a full backup.
+          Auto-backup runs daily on the Pi (keeps 14 days). Last: <span id="last-backup">—</span></p>
+          <div class="row">
+            <button class="ghost" onclick="downloadFile('/api/export.csv','fridge-inventory.csv')">Export CSV</button>
+            <button class="ghost" onclick="downloadFile('/api/backup.db','fridge-backup.db')">Backup database</button>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>🕒 Time zone</h3>
+          <p style="color:var(--muted);font-size:14px;margin:0 0 8px">Used for expiry dates and the 8 a.m. reminder. Server time now: <span id="server-time">…</span></p>
+          <select id="timezone" onchange="saveSetting('timezone',this.value);setTimeout(load,300)">
+            <option value="America/Los_Angeles">Los Angeles (Pacific)</option>
+            <option value="America/Denver">Denver (Mountain)</option>
+            <option value="America/Chicago">Chicago (Central)</option>
+            <option value="America/New_York">New York (Eastern)</option>
+            <option value="Asia/Ho_Chi_Minh">Ho Chi Minh City</option>
+            <option value="UTC">UTC</option>
+          </select>
+        </div>
+        <div class="setting">
+          <h3>🔑 Change password</h3>
+          <p>Changing it logs out all devices; everyone signs in again with the new one.</p>
+          <div class="row">
+            <input id="pw-cur" type="password" placeholder="Current password" autocomplete="current-password" style="flex:1 0 100%">
+            <input id="pw-new" type="password" placeholder="New password" autocomplete="new-password" style="flex:1 0 100%">
+            <button onclick="changePw()" style="flex:1 0 100%">Change password</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p style="color:var(--muted);font-size:12px;text-align:center;margin:14px 0 4px">Barcode data: Open Food Facts (ODbL).</p>
+    <p style="color:var(--muted);font-size:12px;text-align:center;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
   </div>
 </main>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
 <div id="info-tip" role="tooltip" aria-live="polite"><div class="it-body"><div class="it-title" id="info-tip-title"></div><div class="it-text" id="info-tip-text"></div></div><button type="button" class="it-close" onclick="hideInfo()" aria-label="Close">✕</button></div>
 <script>
-let items=[], presets=[], frequent=[], shopping=[], staples=[], editingId=null, addMode='manual';
+let items=[], presets=[], frequent=[], shopping=[], staples=[], cookPlan=[], lastRecipes=[], editingId=null, editingInlineId=null, addMode='manual', buyingShopId=null;
+let sortBy='expiry', quickFilter='all', zoneFilter='', aiSortIds=null, aiSortPrompt='', aiSortReason='';
 const TIPS={
   scan:['🔍 Scan item','Opens your camera. Take a clear photo of the front label or best-by date — AI reads the name, quantity, unit, and expiry, and uses it as the item’s icon.'],
   photo:['🖼️ From photo','Pick an existing photo from your library — AI reads the label or expiry date and uses the photo as the item’s icon.'],
@@ -1644,10 +2247,10 @@ const TIPS={
   quickAdd:['⚡ Quick-add','One-tap shortcuts for groceries you buy often. Tap a chip to fill the form, or × to delete it.'],
   voiceDraft:['🎙️ Voice / Quick Draft','Speak or type a full phrase (e.g. “2 packs chicken in freezer expires in 10 days”) and tap Fill. Pre-fills the form for your review without auto-saving.'],
   receipt:['🧾 Import receipt','Scan a receipt photo or paste text to import multiple items at once. You can review and edit every line before adding.'],
-  cook:['🍳 Cook from what we have','Suggests meal ideas using your current inventory, prioritizing items expiring soon.'],
+  cook:['🍳 Cook from what we have','Suggests meal ideas using your current inventory, prioritizing items expiring soon and skipping pantry basics like salt & pepper.'],
   genIcon:['🎨 Icon','Generates a clean AI flat icon for this item (cached and reused across matching items; counts toward the daily AI cap).'],
-  need:['Need','Adds 1 of this item to your Shopping list without removing it from inventory.'],
-  bought:['Bought ✓','Moves this item from Shopping into Inventory using its usual location, unit, and estimated expiry.']
+  need:['🛒 Add to shopping list','Adds 1 of this item to your Shopping list without removing it from inventory.'],
+  bought:['Bought ✓','Pick which fridge compartment to put this item into and move it from Shopping into Inventory.']
 };
 let infoKey=null, infoPinned=false, infoBtn=null;
 function showInfo(key, pin, btn){
@@ -1678,6 +2281,11 @@ document.addEventListener('click',e=>{
     return;
   }
   if(infoKey && !e.target.closest('#info-tip')) hideInfo();
+  if(!e.target.closest('#inv-toolbar')){ closeSearchSuggest(); closeSortMenu(); }
+  if(!e.target.closest('.st-move-wrap')) document.querySelectorAll('.st-move-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(!e.target.closest('.st-added-wrap')) document.querySelectorAll('.st-added-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(!e.target.closest('.st-plan-wrap')) document.querySelectorAll('.st-plan-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(!e.target.closest('.plan-note-wrap')) document.querySelectorAll('.plan-note-wrap.open').forEach(x=>x.classList.remove('open'));
 },true);
 document.addEventListener('pointerover',e=>{
   if(e.pointerType!=='mouse' || infoPinned) return;
@@ -1689,7 +2297,14 @@ document.addEventListener('pointerout',e=>{
   const btn=e.target.closest('.info-btn[data-tip]');
   if(btn && (!e.relatedTarget || !btn.contains(e.relatedTarget))) hideInfo();
 });
-document.addEventListener('keydown',e=>{ if(e.key==='Escape' && infoKey) hideInfo(); });
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){
+    if(infoKey) hideInfo();
+    closeSearchSuggest();
+    closeSortMenu();
+    document.querySelectorAll('.st-move-wrap.open,.st-added-wrap.open,.st-plan-wrap.open,.plan-note-wrap.open').forEach(x=>x.classList.remove('open'));
+  }
+});
 function setAddMode(m){
   hideInfo();
   if(m!=='voice') stopVoiceRec();
@@ -1714,16 +2329,21 @@ function showSub(k){ show(k==='add'?'add':'inv'); }
 function show(v){
   hideInfo();
   stopVoiceRec();
+  closeSearchSuggest();
+  closeSortMenu();
   const view=(v==='add')?'inv':v;
-  for(const k of ['inv','shop','set']){
-    document.getElementById('view-'+k).style.display=view===k?'':'none';
+  for(const k of ['inv','cook','shop','set']){
+    const el=document.getElementById('view-'+k);
+    if(el) el.style.display=view===k?'':'none';
   }
-  for(const k of ['inv','add','shop','set']){
-    document.getElementById('tab-'+k).className=v===k?'on':'';
+  for(const k of ['inv','add','cook','shop','set']){
+    const tb=document.getElementById('tab-'+k);
+    if(tb) tb.className=v===k?'on':'';
   }
   document.getElementById('sub-add').style.display=v==='add'?'':'none';
   document.getElementById('sub-items').style.display=v==='add'?'none':'';
   document.getElementById('urgent-strip').style.display=v==='add'?'none':'';
+  if(v==='cook'){ renderCookPlan(); renderCookPick(); }
   window.scrollTo(0, 0);
   document.documentElement.scrollTop = 0;
   document.body.scrollTop = 0;
@@ -1774,7 +2394,6 @@ document.querySelectorAll('#view-set .setting').forEach(sec=>{
     const open=body.style.display==='none';
     body.style.display=open?'':'none';
     btn.setAttribute('aria-expanded',String(open));
-    btn.querySelector('.chevron').textContent=open?'▼':'▶';
   };
   h.replaceWith(btn);
   sec.appendChild(body);
@@ -1953,11 +2572,17 @@ function renderShop(){
   const order=['Produce','Meat','Seafood','Dairy & Eggs','Frozen','Bakery','Pantry','Other'];
   el.innerHTML=order.filter(sec=>shopping.some(i=>(i.section||'Other')===sec)).map(sec=>
     `<div style="font-weight:700;color:var(--muted);margin:12px 0 4px">${sec}</div>`+
-    shopping.filter(i=>(i.section||'Other')===sec).map(i=>`
-    <div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
+    shopping.filter(i=>(i.section||'Other')===sec).map(i=>{
+      const defLoc=FRIDGE_LOCS.includes(i.default_location)?i.default_location:'Fridge';
+      const sortBar=(buyingShopId===i.id)?`<div class="shop-sort-row" onclick="event.stopPropagation()">`+
+        `<span class="shop-sort-lbl">Put away in:</span>`+
+        FRIDGE_LOCS.map(z=>`<button type="button" class="shop-zone-btn${z===defLoc?' rec':''}" onclick="confirmBought(${i.id},'${z}')">${ZONE_ICO[z]} ${z}</button>`).join('')+
+        `<button type="button" class="ghost" style="padding:5px 9px;font-size:12px;border-radius:999px" onclick="cancelBought()">Cancel</button></div>`:'';
+      return `<div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
     <div class="meta">need ${i.qty}${i.unit?' '+esc(i.unit):''}</div></div>
     <div class="actions"><span class="info-pair"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button><button type="button" class="info-btn" data-tip="bought" aria-label="Info: Bought">i</button></span>
-    <button class="danger" onclick="delShop(${i.id})">✕</button></div></div>`).join('')
+    <button class="danger" onclick="delShop(${i.id})">✕</button></div>${sortBar}</div>`;
+    }).join('')
   ).join('');
 }
 async function addShop(){
@@ -1973,15 +2598,25 @@ async function need(id){
     body:JSON.stringify({name:i.name,qty:1,unit:i.unit})});
   loadShop(); showToast('🛒 Added '+i.name+' to shopping list');
 }
-async function bought(id){
-  const i=shopping.find(x=>x.id===id);
-  if(i && !confirm('Mark '+i.name+' as bought and add it to inventory?')) return;
+function bought(id){
+  buyingShopId=(buyingShopId===id?null:id);
+  playDoorSound('tap');
+  renderShop();
+}
+function cancelBought(){
+  buyingShopId=null;
+  renderShop();
+}
+async function confirmBought(id,loc){
+  buyingShopId=null;
   haptic(10);
-  const r=await fetch('/api/shopping/'+id+'/bought',{method:'POST'});
+  const r=await fetch('/api/shopping/'+id+'/bought',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({location:loc})});
   const d=await r.json().catch(()=>({}));
   if(r.ok&&d.id) lastAddedId=d.id;
   loadShop(); load();
-  if(r.ok) showToast('✅ Bought '+d.name+' ('+d.qty+(d.unit?' '+d.unit:'')+') → '+d.location+
+  if(r.ok) showToast('✅ Put '+d.name+' ('+d.qty+(d.unit?' '+d.unit:'')+') in '+d.location+
     (d.expiry?', expires '+d.expiry:''));
 }
 async function delShop(id){
@@ -2017,14 +2652,34 @@ async function refreshPage(btn){
   undoTimer=setTimeout(()=>{t.style.display='none';},2000);
   setTimeout(()=>{icon.style.transition='none';icon.style.transform='';},720);
 }
+const SUN_ICO='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+const MOON_ICO='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+function isDarkNow(){
+  const a=document.documentElement.getAttribute('data-theme');
+  return a==='dark'||(!a&&matchMedia('(prefers-color-scheme: dark)').matches);
+}
+function syncThemeBtn(){
+  const b=document.getElementById('theme-btn'); if(!b) return;
+  const dark=isDarkNow();
+  b.innerHTML=dark?SUN_ICO:MOON_ICO;
+  b.setAttribute('aria-label',dark?'Switch to light mode':'Switch to dark mode');
+  b.setAttribute('title',dark?'Switch to light mode':'Switch to dark mode');
+}
+function toggleThemeQuick(){
+  setTheme(isDarkNow()?'light':'dark');
+  playDoorSound('tap');
+  haptic(6);
+}
 function setTheme(t){
   if(t==='system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme',t);
   try{localStorage.setItem('fridge-theme',t);syncThemeColor();}catch(e){}
   const sel=document.getElementById('theme-sel'); if(sel) sel.value=t;
+  syncThemeBtn();
 }
 try{const _t=localStorage.getItem('fridge-theme'); if(_t) setTheme(_t);}catch(e){}
 syncThemeColor();
+syncThemeBtn();
 let urgentFilter='';
 function setUrgent(f){ urgentFilter=(urgentFilter===f?'':f); render(); }
 function renderUrgent(){
@@ -2317,10 +2972,10 @@ async function loadAll(){
   const r=await fetch('/api/bootstrap');
   if(r.status===401){location.reload();return;}
   const d=await r.json();
-  items=d.items; presets=d.presets; frequent=d.frequent||[]; shopping=d.shopping; staples=d.staples||[]; renderStaples();
-  document.getElementById('last-updated').textContent='last refresh at '+
+  items=d.items; presets=d.presets; frequent=d.frequent||[]; shopping=d.shopping; staples=d.staples||[]; cookPlan=d.cook_plan||[]; renderStaples();
+  document.getElementById('last-updated').textContent='Synced '+
     new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
-  render(); renderPresets(); renderShop(); applySettings(d.settings); maybeOpenDoors();
+  render(); renderPresets(); renderShop(); renderCookPlan(); applySettings(d.settings); maybeOpenDoors();
 }
 function applySettings(st){
   if(st.accent){document.documentElement.style.setProperty('--accent',st.accent);try{localStorage.setItem('fridge-accent',st.accent);}catch(e){}}
@@ -2481,11 +3136,147 @@ function quickAddZone(loc){
   const n=document.getElementById('name');
   if(n) n.focus();
 }
+const SEARCH_HINTS=[
+  "Try 'avocado', 'chicken', or 'expired'…",
+  "Type or tap mic to search…",
+  "Use mic for Vosk voice search…",
+  "Search by item, leftover, or zone…"
+];
+let _hintIdx=0;
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+  setInterval(()=>{
+    const s=document.getElementById('search');
+    if(!s || document.activeElement===s || s.value) return;
+    _hintIdx=(_hintIdx+1)%SEARCH_HINTS.length;
+    s.placeholder=SEARCH_HINTS[_hintIdx];
+  },3800);
+}
+function openSearchSuggest(){
+  closeSortMenu();
+  const box=document.getElementById('search-suggest'); if(!box) return;
+  const sampleNames=[];
+  for(const it of items){
+    const n=String(it.name||'').trim().toLowerCase();
+    if(n && !sampleNames.includes(n) && n.length<=18){
+      sampleNames.push(n);
+      if(sampleNames.length>=2) break;
+    }
+  }
+  const chips=[
+    `<button type="button" class="ss-chip voice" onclick="closeSearchSuggest();startVoiceSearch()">🎙️ Voice</button>`,
+    `<button type="button" class="ss-chip" onclick="applySearchSuggest('flt','exp')">expired</button>`,
+    `<button type="button" class="ss-chip" onclick="applySearchSuggest('flt','soon')">≤ 3d</button>`,
+    `<button type="button" class="ss-chip" onclick="applySearchSuggest('flt','cooked')">leftover</button>`,
+    ...sampleNames.map(n=>`<button type="button" class="ss-chip" onclick="applySearchSuggest('q','${escAttr(n)}')">${esc(n)}</button>`)
+  ];
+  box.innerHTML=`<div class="ss-row"><span class="ss-lbl">TRY:</span>${chips.join('')}</div>`;
+  box.classList.add('open');
+}
+function closeSearchSuggest(){
+  const box=document.getElementById('search-suggest');
+  if(box) box.classList.remove('open');
+}
+function applySearchSuggest(type,val){
+  closeSearchSuggest();
+  if(type==='flt'){
+    quickFilter=(quickFilter===val?'all':val);
+    urgentFilter=(val==='exp'||val==='soon')?(quickFilter===val?val:''):'';
+    render();
+    return;
+  }
+  const s=document.getElementById('search');
+  if(s){ s.value=val; syncSearchClear(); }
+  render();
+}
+function toggleSortMenu(e){
+  if(e) e.stopPropagation();
+  closeSearchSuggest();
+  const pop=document.getElementById('sort-popover');
+  const btn=document.getElementById('sort-menu-btn');
+  if(!pop||!btn) return;
+  const open=!pop.classList.contains('open');
+  pop.classList.toggle('open',open);
+  btn.setAttribute('aria-expanded',String(open));
+}
+function closeSortMenu(){
+  const pop=document.getElementById('sort-popover');
+  const btn=document.getElementById('sort-menu-btn');
+  if(pop) pop.classList.remove('open');
+  if(btn) btn.setAttribute('aria-expanded','false');
+}
+function setSortBy(v){
+  sortBy=v;
+  aiSortIds=null; aiSortPrompt=''; aiSortReason='';
+  playDoorSound('tap');
+  render();
+}
+function setQuickFilter(v){
+  quickFilter=v;
+  urgentFilter=(v==='exp'||v==='soon')?v:'';
+  playDoorSound('tap');
+  render();
+}
+function setZoneFilter(v){
+  zoneFilter=v;
+  playDoorSound('tap');
+  render();
+}
+function syncFilterUI(shownCount){
+  document.querySelectorAll('#sp-sort-pills .sp-pill').forEach(b=>b.classList.toggle('on',!aiSortIds && b.dataset.sort===sortBy));
+  const effFlt=urgentFilter||quickFilter;
+  document.querySelectorAll('#sp-filter-pills .sp-pill').forEach(b=>b.classList.toggle('on',b.dataset.flt===effFlt));
+  document.querySelectorAll('#sp-zone-pills .sp-pill').forEach(b=>b.classList.toggle('on',b.dataset.zone===zoneFilter));
+  const cnt=document.getElementById('sp-count');
+  if(cnt) cnt.innerHTML=`Showing <strong>${shownCount}</strong> of ${items.length}`;
+  const sb=document.getElementById('sort-menu-btn');
+  if(sb) sb.classList.toggle('on',Boolean(aiSortIds||sortBy!=='expiry'||effFlt!=='all'||zoneFilter));
+  const bar=document.getElementById('ai-sort-banner');
+  const txt=document.getElementById('ai-sort-text');
+  if(bar&&txt){
+    bar.classList.toggle('on',Boolean(aiSortIds));
+    if(aiSortIds) txt.textContent='✦ '+aiSortReason;
+  }
+}
+async function runAiSort(presetText){
+  const inp=document.getElementById('ai-sort-input');
+  const btn=document.getElementById('ai-sort-go');
+  const promptText=String(presetText!==undefined?presetText:(inp?inp.value:'')).trim();
+  if(!promptText){ if(inp) inp.focus(); return; }
+  if(inp) inp.value=promptText;
+  if(btn){ btn.disabled=true; btn.textContent='…'; }
+  try{
+    const r=await fetch('/api/ai-sort',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({prompt:promptText})});
+    if(r.status===401){ location.reload(); return; }
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){ showToast('⚠️ '+(d.error||'AI sort failed')); return; }
+    aiSortIds=Array.isArray(d.ids)?d.ids:null;
+    aiSortPrompt=promptText;
+    aiSortReason=d.reason||('Sorted for "'+promptText+'"');
+    closeSortMenu();
+    playDoorSound('tap');
+    haptic(8);
+    render();
+    showToast('✦ '+aiSortReason);
+  }catch(e){
+    showToast('⚠️ Sort failed: '+e.message);
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent='Go'; }
+  }
+}
+function clearAiSort(){
+  aiSortIds=null; aiSortPrompt=''; aiSortReason='';
+  const inp=document.getElementById('ai-sort-input'); if(inp) inp.value='';
+  render();
+}
 function resetFilters(){
   const s=document.getElementById('search'); if(s) s.value='';
-  const f=document.getElementById('filter-loc'); if(f) f.value='';
-  urgentFilter='';
+  sortBy='expiry'; quickFilter='all'; zoneFilter=''; urgentFilter='';
+  aiSortIds=null; aiSortPrompt=''; aiSortReason='';
+  const inp=document.getElementById('ai-sort-input'); if(inp) inp.value='';
   syncSearchClear();
+  closeSortMenu();
   render();
 }
 function updateDoorHud(){
@@ -2519,15 +3310,172 @@ function setInvView(v){
   playDoorSound('tap');
   render();
 }
+const VIEW_ICO_LIST='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
+const VIEW_ICO_FRIDGE='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg>';
+function toggleInvView(){
+  setInvView(invView==='fridge'?'list':'fridge');
+}
 function syncInvViewBtns(){
-  const bf=document.getElementById('view-btn-fridge');
-  const bl=document.getElementById('view-btn-list');
-  if(bf){ bf.classList.toggle('on',invView==='fridge'); bf.setAttribute('aria-selected',String(invView==='fridge')); }
-  if(bl){ bl.classList.toggle('on',invView==='list'); bl.setAttribute('aria-selected',String(invView==='list')); }
+  const b=document.getElementById('view-toggle-btn');
+  if(!b) return;
+  const isFridge=(invView==='fridge');
+  b.innerHTML=isFridge?VIEW_ICO_LIST:VIEW_ICO_FRIDGE;
+  b.classList.toggle('on',!isFridge);
+  b.setAttribute('aria-label',isFridge?'Switch to List View':'Switch to Fridge View');
+  b.setAttribute('title',isFridge?'Switch to List View':'Switch to Fridge View');
 }
 syncInvViewBtns();
+function toggleAddedPop(e,btn){
+  if(e) e.stopPropagation();
+  const w=btn&&btn.closest('.st-added-wrap'); if(!w) return;
+  const open=!w.classList.contains('open');
+  document.querySelectorAll('.st-added-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(open) w.classList.add('open');
+}
+function toggleMoveMenu(e,btn){
+  if(e) e.stopPropagation();
+  const w=btn&&btn.closest('.st-move-wrap'); if(!w) return;
+  const open=!w.classList.contains('open');
+  document.querySelectorAll('.st-move-wrap.open,.st-plan-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(open) w.classList.add('open');
+}
+function togglePlanPop(e,btn){
+  if(e) e.stopPropagation();
+  const w=btn&&btn.closest('.st-plan-wrap'); if(!w) return;
+  const open=!w.classList.contains('open');
+  document.querySelectorAll('.st-plan-wrap.open,.st-move-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(open){
+    w.classList.add('open');
+    const inp=w.querySelector('input');
+    if(inp){ inp.focus(); inp.select(); }
+  }
+}
+function togglePlanNote(e,btn){
+  if(e) e.stopPropagation();
+  const w=btn&&btn.closest('.plan-note-wrap'); if(!w) return;
+  const open=!w.classList.contains('open');
+  document.querySelectorAll('.plan-note-wrap.open').forEach(x=>x.classList.remove('open'));
+  if(open) w.classList.add('open');
+}
+function fmtNum(v){
+  const n=Math.round((Number(v)||0)*1000)/1000;
+  return String(n);
+}
+function pluralUnit(qty,unit){
+  const u=String(unit||'').trim();
+  if(!u) return '';
+  if(Math.abs(qty)===1) return u;
+  const low=u.toLowerCase();
+  if(['pcs','oz','kg','g','ml','l','dozen'].includes(low) || low.endsWith('s')) return u;
+  if(low==='box') return 'boxes';
+  if(low==='bunch') return 'bunches';
+  if(low==='loaf') return 'loaves';
+  return u+'s';
+}
+function itemQtyHtml(i){
+  const total=Math.max(0,Number(i.qty)||0);
+  const p=Math.min(total,Math.max(0,Number(i.planned_qty)||0));
+  const u=i.unit?' '+esc(i.unit):'';
+  if(p>0){
+    const free=Math.max(0,Math.round((total-p)*1000)/1000);
+    return `${fmtNum(free)} + <span class="qty-plan-num">${fmtNum(p)}</span>${u}`;
+  }
+  return `${fmtNum(total)}${u}`;
+}
+const NOTE_ICO='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v5h6"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
+function planNoteHtml(i,extraCls){
+  const total=Math.max(0,Number(i.qty)||0);
+  const p=Math.min(total,Math.max(0,Number(i.planned_qty)||0));
+  if(p<=0) return '';
+  const uLabel=i.unit?' '+esc(pluralUnit(p,i.unit)):'';
+  return `<span class="plan-note-wrap${extraCls?' '+extraCls:''}" onclick="event.stopPropagation()">`+
+    `<button type="button" class="plan-note-btn" onclick="togglePlanNote(event,this)" aria-label="Added to Cook Plan note" title="Added to Cook Plan">${NOTE_ICO}</button>`+
+    `<span class="plan-note-pop" role="tooltip">📝 <strong>Added to Cook Plan</strong><br><strong class="qty-plan-num">${fmtNum(p)}${uLabel}</strong> reserved for cooking.</span></span>`;
+}
+const INLINE_UNITS=['','Pcs','pack','bag','box','bottle','can','jar','carton','tray','tub','loaf','bunch','dozen','lb','oz','kg','g','ml','L','gallon'];
+function setInlineExpiry(id,days){
+  const el=document.getElementById('ie-exp-'+id); if(!el) return;
+  if(!days){ el.value=''; return; }
+  const d=new Date(); d.setDate(d.getDate()+days);
+  el.value=localDateStr(d);
+}
+function startInlineEdit(id){
+  selectedShelfId=id;
+  editingInlineId=id;
+  playDoorSound('tap');
+  render();
+  const n=document.getElementById('ie-name-'+id);
+  if(n) n.focus();
+}
+function cancelInlineEdit(){
+  editingInlineId=null;
+  render();
+}
+async function saveInlineEdit(id){
+  const name=(document.getElementById('ie-name-'+id)?.value||'').trim();
+  if(!name){ showToast('⚠️ Item name is required'); return; }
+  const qv=parseFloat(document.getElementById('ie-qty-'+id)?.value);
+  const payload={
+    name,
+    qty:Number.isFinite(qv)&&qv>=0?qv:1,
+    unit:(document.getElementById('ie-unit-'+id)?.value||'').trim(),
+    location:document.getElementById('ie-loc-'+id)?.value||'Fridge',
+    kind:document.getElementById('ie-kind-'+id)?.value||'raw',
+    expiry:document.getElementById('ie-exp-'+id)?.value||''
+  };
+  const r=await fetch('/api/items/'+id,{method:'PATCH',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)});
+  if(r.status===401){ location.reload(); return; }
+  if(!r.ok){
+    const d=await r.json().catch(()=>({}));
+    showToast('⚠️ '+(d.error||'Save failed'));
+    return;
+  }
+  editingInlineId=null;
+  haptic(10);
+  await load();
+  showToast('✅ Saved '+name);
+}
+async function uploadInlinePhoto(id,input){
+  const file=input.files&&input.files[0]; if(!file) return;
+  try{
+    const img=await createImageBitmap(file);
+    const scale=Math.min(1,256/Math.max(img.width,img.height));
+    const c=document.createElement('canvas');
+    c.width=Math.round(img.width*scale); c.height=Math.round(img.height*scale);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    const b64=c.toDataURL('image/jpeg',0.85).split(',')[1];
+    const r=await fetch('/api/items/'+id+'/photo',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({image:b64})});
+    if(r.ok){ await load(); showToast('📷 Photo updated'); }
+    else showToast('⚠️ Photo upload failed');
+  }catch(e){ showToast('⚠️ Photo upload failed'); }
+  input.value='';
+}
+async function confirmAddToPlan(id,clearOnly){
+  const inp=document.getElementById('plan-qty-'+id);
+  const qty=clearOnly?0:parseFloat(inp?inp.value:'0');
+  if(!clearOnly && (!Number.isFinite(qty) || qty<=0)){
+    showToast('⚠️ Enter a valid quantity');
+    if(inp) inp.focus();
+    return;
+  }
+  const r=await fetch('/api/items/'+id+'/plan',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({qty,clear:Boolean(clearOnly)})});
+  if(r.status===401){ location.reload(); return; }
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){ showToast('⚠️ '+(d.error||'Could not update Cook Plan')); return; }
+  document.querySelectorAll('.st-plan-wrap.open').forEach(x=>x.classList.remove('open'));
+  haptic(10);
+  await Promise.all([load(), loadCookPlan()]);
+  if(clearOnly) showToast('Removed from Cook Plan');
+  else showToast('🍳 Added '+fmtNum(qty)+(d.unit?' '+d.unit:'')+' to Cook Plan');
+}
 function selectShelfItem(id){
-  selectedShelfId=(selectedShelfId===id?null:id);
+  if(selectedShelfId===id){ selectedShelfId=null; editingInlineId=null; }
+  else { selectedShelfId=id; if(editingInlineId!==id) editingInlineId=null; }
   playDoorSound('tap');
   haptic(6);
   render();
@@ -2558,44 +3506,55 @@ function formatExactDate(d){
   if(Number.isNaN(dt.getTime())) return d;
   return dt.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
 }
+function formatShortDate(d){
+  if(!d) return '';
+  const dt=new Date(d+'T00:00');
+  if(Number.isNaN(dt.getTime())) return d;
+  return dt.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+}
 function detailExpiryHtml(d){
-  if(!d) return '<span class="st-date">No expiry date</span>';
-  const n=daysLeft(d), fmt=esc(formatExactDate(d));
-  if(n===null) return '<span class="st-date">No expiry date</span>';
-  if(n<0) return `<span class="exp-pill expired">☠️ expired ${-n}d ago</span><span class="st-date">· ${fmt}</span>`;
-  if(n===0) return `<span class="exp-pill expired">⚠️ expires today</span><span class="st-date">· ${fmt}</span>`;
-  if(n<=3) return `<span class="exp-pill soon">⏰ expires in ${n}d</span><span class="st-date">· ${fmt}</span>`;
-  return `<span class="exp-pill">📅 expires in ${n}d</span><span class="st-date">· ${fmt}</span>`;
+  if(!d) return '<span class="st-exp-pill none">No expiry date</span>';
+  const n=daysLeft(d), fmt=esc(formatShortDate(d));
+  if(n===null) return '<span class="st-exp-pill none">No expiry date</span>';
+  if(n<0) return `<span class="st-exp-pill expired">☠️ expired ${-n}d ago · ${fmt}</span>`;
+  if(n===0) return `<span class="st-exp-pill expired">⚠️ expires today · ${fmt}</span>`;
+  if(n<=3) return `<span class="st-exp-pill soon">⏱️ expires in ${n}d · ${fmt}</span>`;
+  return `<span class="st-exp-pill">📅 expires in ${n}d · ${fmt}</span>`;
 }
 let _renderTimer=null;
 function debouncedRender(){clearTimeout(_renderTimer);_renderTimer=setTimeout(render,100);}
 function render(){
   document.getElementById('itemcount').textContent=items.length;
   document.getElementById('shopcount').textContent=shopping.length;
+  const cc=document.getElementById('cookcount'); if(cc) cc.textContent=cookPlan.length;
   updateDoorHud();
   syncInvViewBtns();
-  const q=document.getElementById('search').value.toLowerCase();
-  const fl=document.getElementById('filter-loc').value;
-  const sb=document.getElementById('sort-by').value;
+  const q=document.getElementById('search').value.trim().toLowerCase();
+  const effFlt=urgentFilter||quickFilter;
   renderUrgent();
-  let shown=items.filter(i=>i.name.toLowerCase().includes(q));
-  if(urgentFilter==='exp') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;});
-  if(urgentFilter==='soon') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;});
-  if(fl==='cooked') shown=shown.filter(i=>i.kind==='cooked');
-  else if(fl) shown=shown.filter(i=>i.location===fl);
-  if(sb==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
-  else if(sb==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
+  let shown=items.filter(i=>{
+    if(!q) return true;
+    if(q==='expired'){ const n=daysLeft(i.expiry); return n!==null&&n<=0; }
+    if(q==='leftover'||q==='leftovers'||q==='cooked') return i.kind==='cooked';
+    return i.name.toLowerCase().includes(q) || (i.location||'').toLowerCase().includes(q);
+  });
+  if(effFlt==='exp') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;});
+  else if(effFlt==='soon') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;});
+  else if(effFlt==='cooked') shown=shown.filter(i=>i.kind==='cooked');
+  if(zoneFilter) shown=shown.filter(i=>i.location===zoneFilter);
+  if(aiSortIds&&aiSortIds.length){
+    const rank=new Map(aiSortIds.map((id,idx)=>[id,idx]));
+    shown=[...shown].sort((a,b)=>(rank.has(a.id)?rank.get(a.id):99999)-(rank.has(b.id)?rank.get(b.id):99999));
+  } else if(sortBy==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
+  else if(sortBy==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
   else shown=[...shown].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999'));
+  syncFilterUI(shown.length);
   const el=document.getElementById('list');
   const locIcon={Freezer:'❄️',Fridge:'🧊',Crisper:'🥬',Door:'🚪'};
   const zoneTag={Freezer:(tempUnit==='C'?'-18°C · Frozen':'0°F · Frozen'),Fridge:(tempUnit==='C'?'3°C · Shelves':'38°F · Shelves'),Crisper:'Produce Drawer',Door:'Door Bins'};
-  const moveButtons=i=>'<div class="move-row"><span>Move:</span>'+
-    FRIDGE_LOCS.filter(z=>z!==i.location).map(z=>
-      `<button type="button" class="ghost move-btn" onclick="event.stopPropagation();moveZone(${i.id},'${z}')">${locIcon[z]} ${z}</button>`
-    ).join('')+'</div>';
   if(!shown.length){
     el.className='card';
-    const hasFilter=Boolean(q||fl||urgentFilter);
+    const hasFilter=Boolean(q||zoneFilter||effFlt!=='all'||aiSortIds);
     el.innerHTML=hasFilter
       ? '<div class="empty">No items match your current filter.<br><button type="button" class="ghost empty-reset" onclick="resetFilters()">Reset filters</button></div>'
       : '<div class="empty">Your fridge is empty. Tap Add to stock your first shelf.</div>';
@@ -2603,100 +3562,198 @@ function render(){
   }
   const rest=shown.filter(i=>!FRIDGE_LOCS.includes(i.location));
   const collapsed=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
-  if(invView==='fridge'){
-    el.className='fridge-cab';
-    const zones=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
-    if(rest.length) zones.push('Non-fridge');
-    const trayHtml=i=>`<div class="shelf-tray" onclick="event.stopPropagation()">
+  el.className='fridge-cab';
+  const zones=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
+  if(rest.length) zones.push('Non-fridge');
+  const editSvg='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+  const inlineEditHtml=i=>{
+    const curU=String(i.unit||'');
+    const unitList=INLINE_UNITS.includes(curU)?INLINE_UNITS:[...INLINE_UNITS,curU];
+    const curLoc=FRIDGE_LOCS.includes(i.location)?i.location:'Fridge';
+    const curKind=(i.kind==='cooked'?'cooked':'raw');
+    return `<div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
       <div class="st-head">
-        <div class="st-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
-        <button type="button" class="st-close" onclick="selectShelfItem(${i.id})" aria-label="Close item details" title="Close">×</button>
+        <div class="st-name">✏️ Edit item</div>
+        <button type="button" class="st-close" onclick="cancelInlineEdit()" aria-label="Cancel edit" title="Cancel">×</button>
       </div>
-      <div class="st-exp">${detailExpiryHtml(i.expiry)}</div>
-      <div class="st-qty">
-        <button type="button" class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
-        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-        <button type="button" class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
-      </div>
-      ${moveButtons(i)}
-      <div class="st-acts">
-        <button type="button" class="ghost" onclick="edit(${i.id})">Edit</button>
-        <span class="info-pair"><button type="button" class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
-        <span class="info-pair"><button type="button" class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
-        <button type="button" class="danger" onclick="used(${i.id})">Used up</button>
-        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button type="button" style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
+      <div class="ie-form">
+        <div class="ie-field">
+          <label for="ie-name-${i.id}">Name</label>
+          <input id="ie-name-${i.id}" value="${escAttr(i.name)}" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();saveInlineEdit(${i.id});}">
+        </div>
+        <div class="ie-row">
+          <div class="ie-field" style="flex:.75">
+            <label for="ie-qty-${i.id}">Qty</label>
+            <input id="ie-qty-${i.id}" type="number" inputmode="decimal" min="0" step="any" value="${fmtNum(i.qty)}">
+          </div>
+          <div class="ie-field" style="flex:1.25">
+            <label for="ie-unit-${i.id}">Unit</label>
+            <select id="ie-unit-${i.id}">${unitList.map(u=>`<option value="${escAttr(u)}"${u===curU?' selected':''}>${u?esc(u):'— unit —'}</option>`).join('')}</select>
+          </div>
+        </div>
+        <div class="ie-row">
+          <div class="ie-field">
+            <label for="ie-loc-${i.id}">Location</label>
+            <select id="ie-loc-${i.id}">
+              <option value="Fridge"${curLoc==='Fridge'?' selected':''}>🧊 Fridge</option>
+              <option value="Freezer"${curLoc==='Freezer'?' selected':''}>❄️ Freezer</option>
+              <option value="Crisper"${curLoc==='Crisper'?' selected':''}>🥬 Crisper</option>
+              <option value="Door"${curLoc==='Door'?' selected':''}>🚪 Door</option>
+            </select>
+          </div>
+          <div class="ie-field">
+            <label for="ie-kind-${i.id}">Type</label>
+            <select id="ie-kind-${i.id}">
+              <option value="raw"${curKind==='raw'?' selected':''}>🥕 Fresh</option>
+              <option value="cooked"${curKind==='cooked'?' selected':''}>🍱 Cooked / Leftover</option>
+            </select>
+          </div>
+        </div>
+        <div class="ie-field">
+          <label for="ie-exp-${i.id}">Expiry date</label>
+          <input id="ie-exp-${i.id}" type="date" value="${escAttr(i.expiry||'')}">
+        </div>
+        <div class="ie-chips">
+          <button type="button" class="chip" onclick="setInlineExpiry(${i.id},3)">+3d</button>
+          <button type="button" class="chip" onclick="setInlineExpiry(${i.id},7)">+1w</button>
+          <button type="button" class="chip" onclick="setInlineExpiry(${i.id},14)">+2w</button>
+          <button type="button" class="chip" onclick="setInlineExpiry(${i.id},30)">+1m</button>
+          <button type="button" class="chip clear" onclick="setInlineExpiry(${i.id},0)">Clear</button>
+        </div>
+        <div class="ie-tools">
+          <input type="file" id="ie-photo-${i.id}" accept="image/*" style="display:none" onchange="uploadInlinePhoto(${i.id},this)">
+          <button type="button" class="ghost" onclick="document.getElementById('ie-photo-${i.id}').click()">📷 Photo</button>
+          <button type="button" class="ghost" onclick="genIcon(${i.id},this)">🎨 Generate icon</button>
+        </div>
+        <div class="ie-acts">
+          <button type="button" class="ie-save" onclick="saveInlineEdit(${i.id})">Save changes</button>
+          <button type="button" class="ghost ie-cancel" onclick="cancelInlineEdit()">Cancel</button>
+        </div>
       </div>
     </div>`;
-    const tileHtml=i=>`<div data-item-id="${i.id}" class="shelf-item${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+  };
+  const trayHtml=(i,showThumb)=>{
+    if(editingInlineId===i.id) return inlineEditHtml(i);
+    const addedTxt=i.added?formatExactDate(i.added):'Unknown';
+    const total=Math.max(0,Number(i.qty)||0);
+    const p=Math.min(total,Math.max(0,Number(i.planned_qty)||0));
+    const rem=Math.max(0,Math.round((total-p)*1000)/1000);
+    const defAdd=rem>0?fmtNum(Math.min(1,rem)):fmtNum(Math.min(1,total));
+    const moveOpts=FRIDGE_LOCS.filter(z=>z!==i.location).map(z=>
+      `<button type="button" class="st-move-opt" onclick="event.stopPropagation();moveZone(${i.id},'${z}')">${locIcon[z]} ${z}</button>`
+    ).join('');
+    return `<div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
+      <div class="st-head">
+        <div class="st-head-main">
+          ${showThumb?`<div class="ld-thumb">${itemIcon(i)}</div>`:''}
+          <div class="st-title-col">
+            <div class="st-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+            <div class="st-exp">${detailExpiryHtml(i.expiry)}<span class="st-added-wrap"><button type="button" class="st-added-btn" onclick="toggleAddedPop(event,this)" aria-label="Show date added">📅 <span>Date added</span></button><div class="st-added-pop" role="tooltip">Added: <strong>${esc(addedTxt)}</strong></div></span>${planNoteHtml(i,'left-pop')}</div>
+          </div>
+        </div>
+        <div class="st-head-btns">
+          <button type="button" class="st-ico-btn" onclick="startInlineEdit(${i.id})" aria-label="Edit item" title="Edit">${editSvg}</button>
+          <button type="button" class="st-close" onclick="selectShelfItem(${i.id})" aria-label="Close item details" title="Close">×</button>
+        </div>
+      </div>
+      <div class="st-mid-row">
+        <div class="st-stepper">
+          <button type="button" onclick="bump(${i.id},-1)" aria-label="Decrease quantity">−</button>
+          <div class="qty">${itemQtyHtml(i)}</div>
+          <button type="button" onclick="bump(${i.id},1)" aria-label="Increase quantity">+</button>
+        </div>
+        <div class="st-mid-right">
+          <div class="st-plan-wrap">
+            <button type="button" class="st-plan-btn${p>0?' planned':''}" onclick="togglePlanPop(event,this)" aria-label="Add to Cook Plan" title="Add to Cook Plan">🍳 Cook Plan</button>
+            <div class="st-plan-pop" onclick="event.stopPropagation()">
+              <div class="st-plan-pop-lbl">${rem>0?`Add to Cook Plan (max ${fmtNum(rem)}${i.unit?' '+esc(i.unit):''})`:'All quantity is in Cook Plan'}</div>
+              ${rem>0?`<div class="st-plan-pop-row"><input id="plan-qty-${i.id}" type="number" inputmode="decimal" min="0.1" max="${fmtNum(rem)}" step="any" value="${defAdd}" aria-label="Quantity to add to Cook Plan" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}"><span class="st-plan-pop-unit">${esc(i.unit||'qty')}</span></div>`:''}
+              <div class="st-plan-pop-acts">
+                ${p>0?`<button type="button" class="ghost" onclick="confirmAddToPlan(${i.id},true)">Clear</button>`:''}
+                <button type="button" class="ghost" onclick="this.closest('.st-plan-wrap').classList.remove('open')">Cancel</button>
+                ${rem>0?`<button type="button" onclick="confirmAddToPlan(${i.id},false)">Confirm</button>`:''}
+              </div>
+            </div>
+          </div>
+          <div class="st-move-wrap">
+            <button type="button" class="st-move-trigger" onclick="toggleMoveMenu(event,this)" aria-label="Move to another compartment">⇄ Move ▾</button>
+            <div class="st-move-menu" role="menu">${moveOpts}</div>
+          </div>
+        </div>
+      </div>
+      <div class="st-div"></div>
+      <div class="st-acts">
+        <button type="button" class="st-shop-btn" onclick="need(${i.id})">🛒 Add to shopping list</button>
+        <button type="button" class="danger st-used-btn" onclick="used(${i.id})">✓ Used up</button>
+        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button type="button" class="st-toss-btn" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
+      </div>
+    </div>`;
+  };
+  const tileHtml=i=>{
+    const p=Math.min(Math.max(0,Number(i.qty)||0),Math.max(0,Number(i.planned_qty)||0));
+    return `<div data-item-id="${i.id}" class="shelf-item${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+      ${p>0?`<span class="si-plan-note">${planNoteHtml(i,'left-pop')}</span>`:''}
       ${i.kind==='cooked'?'<span class="si-cooked" title="Cooked leftover" aria-label="Cooked leftover">🍲</span>':''}
       ${itemIcon(i)}
       <div class="si-name">${esc(i.name)}</div>
-      <div class="si-qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+      <div class="si-qty">${itemQtyHtml(i)}</div>
       ${shortExpiryPill(i.expiry)}
     </div>`;
-    el.innerHTML='<div class="fridge-led" aria-hidden="true"></div>'+zones.map(loc=>{
-      const isLegacy=(loc==='Non-fridge');
-      const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
-      const open=!collapsed[loc];
-      const zCls=loc==='Freezer'?' fzone-freezer':loc==='Crisper'?' fzone-crisper':loc==='Door'?' fzone-door':isLegacy?' fzone-legacy':'';
-      const ledgeCls=(loc==='Door'?'door-rail':'shelf-ledge');
-      let shelvesHtml='';
-      if(open){
-        const selItem=rows.find(x=>x.id===selectedShelfId);
+  };
+  const listRowHtml=i=>{
+    if(selectedShelfId===i.id) return `<div class="list-detail-card">${trayHtml(i,true)}</div>`;
+    return `<div data-item-id="${i.id}" class="list-row${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+      ${itemIcon(i)}
+      <div class="lr-grow">
+        <div class="lr-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+        <div>${detailExpiryHtml(i.expiry)}</div>
+      </div>
+      <div class="lr-qty-col" onclick="event.stopPropagation()">
+        ${planNoteHtml(i,'')}
+        <div class="st-stepper">
+          <button type="button" onclick="bump(${i.id},-1)" aria-label="Decrease quantity">−</button>
+          <div class="qty">${itemQtyHtml(i)}</div>
+          <button type="button" onclick="bump(${i.id},1)" aria-label="Increase quantity">+</button>
+        </div>
+      </div>
+    </div>`;
+  };
+  el.innerHTML='<div class="fridge-led" aria-hidden="true"></div>'+zones.map(loc=>{
+    const isLegacy=(loc==='Non-fridge');
+    const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
+    const open=!collapsed[loc];
+    const zCls=loc==='Freezer'?' fzone-freezer':loc==='Crisper'?' fzone-crisper':loc==='Door'?' fzone-door':isLegacy?' fzone-legacy':'';
+    const ledgeCls=(loc==='Door'?'door-rail':'shelf-ledge');
+    const selItem=open?rows.find(x=>x.id===selectedShelfId):null;
+    let bodyHtml='';
+    if(open){
+      if(invView==='fridge'){
         const gridRows=selItem?rows.filter(x=>x.id!==selItem.id):rows;
         if(selItem){
-          shelvesHtml+=`<div class="shelf-block spotlight-block"><div class="shelf-spotlight">${tileHtml(selItem)}${trayHtml(selItem)}</div>`+
+          bodyHtml+=`<div class="shelf-block spotlight-block"><div class="shelf-spotlight">${tileHtml(selItem)}${trayHtml(selItem,false)}</div>`+
             `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
         }
         for(let idx=0;idx<gridRows.length;idx+=3){
           const chunk=gridRows.slice(idx,idx+3);
-          shelvesHtml+=`<div class="shelf-block"><div class="shelf-grid">${chunk.map(tileHtml).join('')}</div>`+
+          bodyHtml+=`<div class="shelf-block"><div class="shelf-grid">${chunk.map(tileHtml).join('')}</div>`+
             `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
         }
+      } else {
+        bodyHtml=`<div class="list-stack">${rows.map(listRowHtml).join('')}</div>`;
       }
-      return `<section class="fzone${zCls}">`+
-        (loc==='Crisper'?'<div class="drawer-grip" aria-hidden="true"></div>':'')+
-        `<div class="fzone-bar"><button class="fzone-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}" onclick="toggleCat('${loc}')">`+
-        `<span>${isLegacy?'📦 Non-fridge (cleanup)':(locIcon[loc]+' '+loc)}<span class="fzone-cnt">${rows.length}</span>`+
-        (zoneTag[loc]?`<span class="fzone-tag">${zoneTag[loc]}</span>`:'')+`</span>`+
-        `<span class="chevron">${open?'▼':'▶'}</span></button>`+
-        (isLegacy?'':`<button type="button" class="fzone-add" onclick="event.stopPropagation();quickAddZone('${loc}')" aria-label="Add to ${loc}" title="Add to ${loc}">+</button>`)+
-        `</div>`+shelvesHtml+`</section>`;
-    }).join('');
-    lastAddedId=null;
-    return;
-  }
-  el.className='card';
-  const groups=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
-  if(rest.length) groups.push('Non-fridge');
-  const rowHtml=i=>`
-    <div data-item-id="${i.id}" class="item${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="this.classList.toggle('open')">
-      ${itemIcon(i)}
-      <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
-      <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
-      <div class="qtyctl">
-        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},-1)">−</button>
-        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},1)">+</button>
-      </div>
-      <div class="actions">
-        ${moveButtons(i)}
-        <button class="ghost" onclick="edit(${i.id})">Edit</button>
-        <span class="info-pair"><button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
-        <span class="info-pair"><button class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
-        <button class="danger" onclick="used(${i.id})">Used up</button>
-        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
-      </div>
-    </div>`;
-  el.innerHTML=groups.map(loc=>{
-    const isLegacy=(loc==='Non-fridge');
-    const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
-    const open=!collapsed[loc];
-    return `<button class="expand-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}"
-      onclick="toggleCat('${loc}')" style="font-size:16px;margin-top:12px">
-      <span>${isLegacy?'📦 Non-fridge (cleanup)':(locIcon[loc]+' '+loc)} (${rows.length})</span>
-      <span class="chevron">▶</span></button>`+
-      (open?rows.map(rowHtml).join(''):'');
+    }
+    const hintHtml=(open && !selItem)?'<span class="fzone-hint">Tap item for details</span>':'';
+    const ico=isLegacy?'📦':(locIcon[loc]||'🧊');
+    const zName=isLegacy?'Non-fridge (cleanup)':loc;
+    const zSub=isLegacy?'Pantry & Other':(zoneTag[loc]||'');
+    return `<section class="fzone${zCls}">`+
+      (loc==='Crisper'?'<div class="drawer-grip" aria-hidden="true"></div>':'')+
+      `<div class="fzone-bar"><button class="fzone-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}" onclick="toggleCat('${loc}')">`+
+      `<span class="fzone-title"><span class="fzone-ico" aria-hidden="true">${ico}</span><span>${zName}</span><span class="fzone-cnt">${rows.length}</span>`+
+      (zSub?`<span class="fzone-tag">${zSub}</span>`:'')+`</span>`+
+      `${hintHtml}<span class="chevron">${open?'▼':'▶'}</span></button>`+
+      (isLegacy?'':`<button type="button" class="fzone-add" onclick="event.stopPropagation();quickAddZone('${loc}')" aria-label="Add to ${loc}" title="Add to ${loc}">+</button>`)+
+      `</div>`+bodyHtml+`</section>`;
   }).join('');
   lastAddedId=null;
 }
@@ -2715,6 +3772,7 @@ function edit(id){
   document.getElementById('kind').value=(i.kind==='cooked'?'cooked':'raw');
   document.getElementById('addbtn').textContent='Save changes';
   document.getElementById('canceledit').style.display='';
+  const gw=document.getElementById('edit-genicon-wrap'); if(gw) gw.style.display='';
   window.scrollTo({top:0,behavior:'smooth'});
   document.getElementById('name').focus();
 }
@@ -2732,7 +3790,11 @@ function cancelEdit(){
   document.getElementById('kind').value='raw';
   document.getElementById('addbtn').textContent='Add to Fridge';
   document.getElementById('canceledit').style.display='none';
+  const gw=document.getElementById('edit-genicon-wrap'); if(gw) gw.style.display='none';
   toggleMoreOpts(false);
+}
+function genIconEditing(btn){
+  if(editingId) genIcon(editingId,btn);
 }
 async function add(){
   const name=document.getElementById('name').value.trim();
@@ -3240,32 +4302,217 @@ function renderCookPick(){
     <span>${esc(i.name)} <span style="color:var(--muted)">${i.qty}${i.unit?' '+esc(i.unit):''}</span></span>
     </label>`).join(''):'<div class="empty">No items yet.</div>';
 }
-function toggleCook(){
-  const b=document.getElementById('cook-box');
-  const open=b.style.display==='none';
-  b.style.display=open?'':'none';
-  document.getElementById('cook-head').setAttribute('aria-expanded',open);
-  if(open) renderCookPick();
+function clearCook(){
+  lastRecipes=[];
+  const el=document.getElementById('cook-result');
+  if(el) el.innerHTML='';
+  const cb=document.getElementById('cook-clear-btn');
+  if(cb) cb.style.display='none';
+}
+const STYLE_NAMES={quick:'⚡ Quick', 'high-protein':'💪 High-Protein', 'one-pan':'🍳 One-Pan',
+  healthy:'🥗 Healthy', comfort:'🍲 Comfort', soup:'🍜 Soup/Stew', 'meal-prep':'🍱 Meal Prep'};
+const DIET_NAMES={'low-carb':'🥑 Low-Carb', vegetarian:'🥬 Vegetarian', pescatarian:'🐟 Pescatarian',
+  'gluten-free':'🌾 Gluten-Free', 'dairy-free':'🥛 Dairy-Free', 'low-sodium':'🧂 Low-Sodium'};
+async function loadCookPlan(){
+  const r=await fetch('/api/cook-plan');
+  if(r.status===401){ location.reload(); return; }
+  cookPlan=await r.json().catch(()=>[]);
+  renderCookPlan();
+}
+function renderCookPlan(){
+  const cc=document.getElementById('cookcount'); if(cc) cc.textContent=cookPlan.length;
+  const meta=document.getElementById('cook-plan-meta');
+  if(meta){
+    const pr=cookPlan.filter(x=>x.priority).length;
+    meta.textContent=cookPlan.length?(cookPlan.length+' saved'+(pr?' · 👍 '+pr+' priority':'')):'';
+  }
+  const el=document.getElementById('cook-plan-list'); if(!el) return;
+  if(!cookPlan.length){
+    el.innerHTML='<div class="empty" style="padding:14px 6px">No saved dishes yet. Generate ideas below and tap <strong>+ Save to Cook Plan</strong>.</div>';
+    return;
+  }
+  el.innerHTML=cookPlan.map(x=>{
+    const tags=[];
+    if(x.cuisine&&x.cuisine!=='any') tags.push(x.cuisine);
+    if(x.meal_style&&STYLE_NAMES[x.meal_style]) tags.push(STYLE_NAMES[x.meal_style]);
+    if(x.diet&&DIET_NAMES[x.diet]) tags.push(DIET_NAMES[x.diet]);
+    return `<div class="cp-card${x.priority?' prio':''}">
+      <div class="cp-head">
+        <div class="cp-title">${x.priority?'👉 ':''}${esc(x.title)}</div>
+        ${x.priority?'<span class="cp-prio-badge">👍 Priority</span>':''}
+      </div>
+      ${tags.length?`<div class="cp-tags">${tags.map(t=>`<span class="cp-tag">${esc(t)}</span>`).join('')}</div>`:''}
+      <div class="meta">Uses: ${(x.uses||[]).map(esc).join(', ')||'—'}${
+        (x.missing||[]).length?' · Need: '+x.missing.map(esc).join(', '):''}</div>
+      ${x.steps?`<div style="font-size:14px;line-height:1.4">${esc(x.steps)}</div>`:''}
+      <div class="cp-acts">
+        <button type="button" class="ghost cp-prio-btn${x.priority?' on':''}" onclick="toggleCookPlanPriority(${x.id})">${x.priority?'👍 Prioritized':'👍 Prioritize'}</button>
+        ${(x.missing||[]).length?`<button type="button" class="ghost" onclick="addMissingToShop(${x.id})">🛒 Add missing</button>`:''}
+        <button type="button" class="ghost" onclick="delCookPlan(${x.id},true)">✓ Cooked</button>
+        <button type="button" class="danger" onclick="delCookPlan(${x.id},false)" aria-label="Remove dish">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+async function saveToCookPlan(idx,btn,prio){
+  const rec=lastRecipes[idx]; if(!rec) return;
+  if(btn) btn.disabled=true;
+  const r=await fetch('/api/cook-plan',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({...rec,priority:prio?1:0})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    if(btn){ btn.textContent=prio?'👍 Saved (Priority)':'✓ Saved'; }
+    haptic(10);
+    await loadCookPlan();
+    showToast((prio?'👍 Saved as Priority: ':'📋 Saved to Cook Plan: ')+rec.title);
+  } else {
+    if(btn) btn.disabled=false;
+    showToast('⚠️ Could not save dish');
+  }
+}
+async function toggleCookPlanPriority(id){
+  const r=await fetch('/api/cook-plan/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    haptic(8);
+    await loadCookPlan();
+  }
+}
+async function delCookPlan(id,cooked){
+  const r=await fetch('/api/cook-plan/'+id+(cooked?'?cooked=1':''),{method:'DELETE'});
+  if(r.ok){
+    await Promise.all([loadCookPlan(), load()]);
+    showToast(cooked?'✓ Marked cooked and updated inventory':'Removed from Cook Plan');
+  }
+}
+async function addMissingToShop(id){
+  const x=cookPlan.find(p=>p.id===id); if(!x||!(x.missing||[]).length) return;
+  for(const item of x.missing){
+    await fetch('/api/shopping',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:item,qty:1})});
+  }
+  await loadShop();
+  showToast('🛒 Added '+x.missing.length+' missing item(s) to Shopping');
 }
 async function cookIdeas(btn){
   const el=document.getElementById('cook-result');
+  const cb=document.getElementById('cook-clear-btn');
   el.innerHTML='<p style="color:var(--muted)">Thinking…</p>'; btn.disabled=true;
+  if(cb) cb.style.display='none';
   try{
     const r=await fetch('/api/cook',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({cuisine:document.getElementById('cuisine').value,
+      body:JSON.stringify({
+        cuisine:document.getElementById('cuisine').value,
+        meal_style:document.getElementById('cook-style')?.value||'any',
+        diet:document.getElementById('cook-diet')?.value||'none',
         ids:document.getElementById('cook-mode').value==='select'
           ?[...document.querySelectorAll('.cook-check:checked')].map(c=>parseInt(c.value))
           :null})});
     const d=await r.json();
-    if(!r.ok){el.innerHTML='<p>'+esc(d.error||'Failed.')+'</p>';return;}
-    el.innerHTML=d.recipes.map(x=>`<div class="item"><div class="grow">
-      <div class="name" style="font-size:16px">${esc(x.title)}</div>
-      <div class="meta">Uses: ${x.uses.map(esc).join(', ')||'—'}${
-        x.missing.length?' · Missing: '+x.missing.map(esc).join(', '):''}</div>
-      <div style="font-size:14px;margin-top:4px">${esc(x.steps)}</div></div></div>`).join('');
-  }catch(e){el.innerHTML='<p>Failed: '+esc(e.message)+'</p>';}
-  btn.disabled=false;
+    if(!r.ok){
+      el.innerHTML='<p>'+esc(d.error||'Failed.')+'</p>';
+      if(cb) cb.style.display='';
+      return;
+    }
+    lastRecipes=d.recipes||[];
+    el.innerHTML=lastRecipes.map((x,idx)=>`<div class="cp-card">
+      <div class="cp-title">${esc(x.title)}</div>
+      <div class="meta">Uses: ${(x.uses||[]).map(esc).join(', ')||'—'}${
+        (x.missing||[]).length?' · Need: '+x.missing.map(esc).join(', '):''}</div>
+      <div style="font-size:14px;line-height:1.4">${esc(x.steps)}</div>
+      <div class="cp-acts">
+        <button type="button" onclick="saveToCookPlan(${idx},this,false)">+ Save to Cook Plan</button>
+        <button type="button" class="ghost" onclick="saveToCookPlan(${idx},this,true)">👍 Save as Priority</button>
+      </div></div>`).join('')+
+      '<div class="row" style="margin-top:8px"><button type="button" class="ghost" onclick="clearCook()">Clear suggestions</button></div>';
+    if(cb) cb.style.display='';
+  }catch(e){
+    el.innerHTML='<p>Failed: '+esc(e.message)+'</p>';
+    if(cb) cb.style.display='';
+  }finally{
+    btn.disabled=false;
+  }
+}
+function toggleDevTools(){
+  const b=document.getElementById('dev-tools-box');
+  const h=document.getElementById('dev-tools-head');
+  if(!b||!h) return;
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  h.setAttribute('aria-expanded',String(open));
+}
+async function toggleNotes(){
+  const b=document.getElementById('notes-box');
+  const h=document.getElementById('notes-head');
+  if(!b||!h) return;
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  h.setAttribute('aria-expanded',String(open));
+  if(open) loadNotes();
+}
+async function loadNotes(){
+  const el=document.getElementById('notes-list'); if(!el) return;
+  const r=await fetch('/api/notes'); if(r.status===401){ location.reload(); return; }
+  const list=await r.json().catch(()=>[]);
+  el.innerHTML=list.length?list.map(n=>`<div class="note-item"><div class="grow">`+
+    `<div class="note-text">${esc(n.text)}</div>`+
+    `<div class="note-meta">${n.author?esc(n.author)+' · ':''}${esc(n.created)}</div></div>`+
+    `<button type="button" class="danger" style="padding:5px 9px;font-size:13px" aria-label="Delete note" onclick="delNote(${n.id})">✕</button></div>`
+  ).join(''):'<div class="empty" style="padding:10px 0">No notes yet.</div>';
+}
+async function addNote(){
+  const tEl=document.getElementById('note-text');
+  const aEl=document.getElementById('note-author');
+  const text=(tEl?tEl.value:'').trim();
+  if(!text){ if(tEl) tEl.focus(); return; }
+  const r=await fetch('/api/notes',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({text,author:(aEl?aEl.value:'').trim()})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    tEl.value='';
+    await loadNotes();
+    showToast('📝 Note saved');
+  }
+}
+async function delNote(id){
+  await fetch('/api/notes/'+id,{method:'DELETE'});
+  loadNotes();
+}
+async function toggleApiLogs(){
+  const b=document.getElementById('logs-box');
+  const h=document.getElementById('logs-head');
+  if(!b||!h) return;
+  const open=b.style.display==='none';
+  b.style.display=open?'':'none';
+  h.setAttribute('aria-expanded',String(open));
+  if(open) loadApiLogs();
+}
+async function loadApiLogs(){
+  const el=document.getElementById('logs-list');
+  const sum=document.getElementById('logs-summary');
+  if(!el) return;
+  const q=new URLSearchParams();
+  const a=document.getElementById('log-actor')?.value||'';
+  const s=document.getElementById('log-status')?.value||'';
+  if(a) q.set('actor',a);
+  if(s) q.set('status',s);
+  const r=await fetch('/api/logs'+(q.toString()?'?'+q.toString():''));
+  if(r.status===401){ location.reload(); return; }
+  const d=await r.json().catch(()=>({logs:[],total:0}));
+  if(sum) sum.textContent=`Showing ${d.logs.length} of ${d.total} logged API call(s) (keeps latest 200; secrets are never logged).`;
+  el.innerHTML=d.logs.length?d.logs.map(l=>{
+    const cls=l.status>=500?'err':l.status>=400?'warn':'ok';
+    return `<div class="log-row"><div class="log-top">`+
+      `<span class="log-st ${cls}">${l.status}</span>`+
+      `<span class="log-path">${esc(l.method)} ${esc(l.path)}</span></div>`+
+      `<div class="log-meta">${esc(l.ts)} · ${esc(l.actor)} (${esc(l.client)}) · ${esc(l.ip)} · ${l.ms}ms</div></div>`;
+  }).join(''):'<div class="empty" style="padding:12px 0">No API calls logged yet.</div>';
+}
+async function clearApiLogs(){
+  if(!confirm('Clear all saved API call logs?')) return;
+  const r=await fetch('/api/logs',{method:'DELETE'});
+  if(r.ok){ loadApiLogs(); showToast('API logs cleared'); }
 }
 function renderStaples(){
   const el=document.getElementById('staple-list'); if(!el) return;
@@ -4735,6 +5982,57 @@ def _xlsx_bytes(rows):
     return buf.getvalue()
 
 
+_api_log_lock = threading.Lock()
+_api_log_writes = 0
+
+
+def _client_label(ua):
+    s = str(ua or "")
+    low = s.lower()
+    if not low:
+        return "Unknown"
+    if "shortcuts" in low or "backgroundshortcutrunner" in low or "cfnetwork" in low:
+        return "Shortcuts"
+    if "iphone" in low:
+        return "iPhone"
+    if "ipad" in low:
+        return "iPad"
+    if "android" in low:
+        return "Android"
+    if "curl" in low:
+        return "curl"
+    if "python" in low:
+        return "Python"
+    if "macintosh" in low or "windows" in low or "linux" in low:
+        return "Desktop"
+    return s[:20]
+
+
+def _log_api_call(actor, client, ip, method, path, status, ms):
+    """Record API call metadata to SQLite (never logs secrets/bodies), capped at 200 rows."""
+    global _api_log_writes
+    try:
+        ts = _now().strftime("%Y-%m-%d %H:%M:%S")
+        with _api_log_lock:
+            _api_log_writes += 1
+            should_prune = (_api_log_writes % 20 == 0)
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO api_logs (ts, actor, client, ip, method, path, status, ms) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (ts, str(actor)[:32], str(client)[:24], str(ip)[:45],
+                 str(method)[:10], str(path)[:120], int(status), max(0, int(ms))),
+            )
+            if should_prune:
+                conn.execute(
+                    "DELETE FROM api_logs WHERE id NOT IN "
+                    "(SELECT id FROM api_logs ORDER BY id DESC LIMIT 200)"
+                )
+            conn.commit()
+    except Exception:
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30  # drop idle keep-alive threads (iOS)
@@ -4743,6 +6041,9 @@ class Handler(BaseHTTPRequestHandler):
         self._body_read = 0
         self._body_expected = 0
         self._body_invalid = False
+        self._req_start = time.monotonic()
+        self._req_actor = ""
+        self._api_logged = False
         ok = super().parse_request()
         if ok:
             te = self.headers.get_all("Transfer-Encoding", []) or []
@@ -4805,6 +6106,37 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
+        self._maybe_log_api(code)
+
+    def _maybe_log_api(self, code):
+        if getattr(self, "_api_logged", False):
+            return
+        self._api_logged = True
+        try:
+            raw_path = getattr(self, "path", "") or ""
+            path = urlparse(raw_path).path
+            if not (path.startswith("/api/") or path == "/login"):
+                return
+            if self.command == "GET" and path == "/api/logs":
+                return
+            actor = getattr(self, "_req_actor", "")
+            if not actor:
+                if _valid_cookie(self.headers.get("Cookie")):
+                    actor = "Browser"
+                elif _valid_bearer(self.headers.get("Authorization")):
+                    actor = "API Token"
+                else:
+                    actor = "Unauthenticated"
+            ip = str(self.client_address[0]) if getattr(self, "client_address", None) else ""
+            if ip in ("127.0.0.1", "::1"):
+                xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                if xff:
+                    ip = xff
+            client = _client_label(self.headers.get("User-Agent"))
+            ms = int((time.monotonic() - getattr(self, "_req_start", time.monotonic())) * 1000)
+            _log_api_call(actor, client, ip, self.command or "", path, code, ms)
+        except Exception:
+            pass
 
     def _rate_limited(self):
         ip = self.client_address[0]
@@ -4868,19 +6200,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authed(self):
         if not PASSWORD and not API_TOKEN:
+            self._req_actor = "Unconfigured"
             return False  # fail closed: no credentials configured
         if self.command in ("POST", "PATCH", "DELETE") and not self._origin_ok():
             self._origin_blocked = True
+            self._req_actor = "Blocked (CSRF)"
             return False
         if _valid_cookie(self.headers.get("Cookie")):
+            self._req_actor = "Browser"
             return True
         auth = self.headers.get("Authorization")
         if auth:
             if self._rate_limited():
+                self._req_actor = "Rate-limited"
                 return False
             if _valid_bearer(auth):
+                self._req_actor = "API Token"
                 return True
             self._record_fail()
+            self._req_actor = "Invalid Token"
+            return False
+        self._req_actor = "Unauthenticated"
         return False
 
     def _login(self, error=""):
@@ -5002,6 +6342,9 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM shopping ORDER BY name COLLATE NOCASE")]
                 for sh in shopping:
                     sh["section"] = _section(sh["name"])
+                    sh["default_location"] = _default_bought_location(conn, sh["name"])[0]
+                cook_plan = [_serialize_cook_plan(r) for r in conn.execute(
+                    "SELECT * FROM cook_plan ORDER BY priority DESC, id DESC LIMIT 100")]
                 settings = {r["key"]: r["value"] for r in conn.execute(
                     "SELECT key, value FROM settings")}
             bg = _bg_path()
@@ -5022,7 +6365,8 @@ class Handler(BaseHTTPRequestHandler):
             if disk_bak and disk_bak > (settings.get("last_backup") or ""):
                 settings["last_backup"] = disk_bak
             self._json({"items": items, "presets": presets, "frequent": frequent,
-                        "staples": staples, "shopping": shopping, "settings": settings})
+                        "staples": staples, "shopping": shopping,
+                        "cook_plan": cook_plan, "settings": settings})
         elif path == "/api/settings":
             with db() as conn:
                 rows = conn.execute("SELECT key, value FROM settings").fetchall()
@@ -5165,10 +6509,51 @@ class Handler(BaseHTTPRequestHandler):
                 pinned_names = {str(p.get("name") or "").strip().lower() for p in pinned}
                 frequent = _frequent_items(conn, pinned_names, limit=8)
             self._json({"pinned": pinned, "frequent": frequent})
+        elif path == "/api/notes":
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, author, created FROM notes ORDER BY id DESC LIMIT 100"
+                ).fetchall()
+            self._json([dict(r) for r in rows])
+        elif path == "/api/logs":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            actor_f = (qs.get("actor") or [""])[0].strip()
+            status_f = (qs.get("status") or [""])[0].strip()
+            where, args = [], []
+            if actor_f in ("Browser", "API Token", "Login", "Unauthenticated"):
+                if actor_f == "Login":
+                    where.append("actor LIKE ?")
+                    args.append("Login%")
+                else:
+                    where.append("actor=?")
+                    args.append(actor_f)
+            if status_f == "err":
+                where.append("status >= 400")
+            sql = "SELECT id, ts, actor, client, ip, method, path, status, ms FROM api_logs"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY id DESC LIMIT 200"
+            with db() as conn:
+                rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+                total = conn.execute("SELECT COUNT(*) FROM api_logs").fetchone()[0]
+            self._json({"logs": rows, "total": total})
+        elif path == "/api/cook-plan":
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM cook_plan ORDER BY priority DESC, id DESC LIMIT 100"
+                ).fetchall()
+            self._json([_serialize_cook_plan(r) for r in rows])
         elif path == "/api/shopping":
             with db() as conn:
                 rows = conn.execute("SELECT * FROM shopping ORDER BY name COLLATE NOCASE").fetchall()
-            self._json([{**dict(r), "section": _section(r["name"])} for r in rows])
+                out = []
+                for r in rows:
+                    item = dict(r)
+                    item["section"] = _section(r["name"])
+                    item["default_location"] = _default_bought_location(conn, r["name"])[0]
+                    out.append(item)
+            self._json(out)
         elif path == "/api/items":
             with db() as conn:
                 rows = conn.execute(
@@ -5380,6 +6765,12 @@ class Handler(BaseHTTPRequestHandler):
             if d is None:
                 return self._json({"error": "request too large"}, 413)
             cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
+            meal_style = str(d.get("meal_style") or "any").strip().lower()
+            if meal_style not in COOK_STYLE_LABELS:
+                meal_style = "any"
+            diet = str(d.get("diet") or "none").strip().lower()
+            if diet not in COOK_DIET_LABELS:
+                diet = "none"
             ids = d.get("ids")
             with db() as conn:
                 rows = conn.execute(
@@ -5397,10 +6788,19 @@ class Handler(BaseHTTPRequestHandler):
                 + (f" (expires {r['expiry']})" if r["expiry"] else "")
                 + (" [cooked leftover]" if r["kind"] == "cooked" else "")
                 for r in rows[:80])
+            prefs = []
+            if COOK_STYLE_LABELS[meal_style]:
+                prefs.append(f"Meal style: {COOK_STYLE_LABELS[meal_style]}.")
+            if COOK_DIET_LABELS[diet]:
+                prefs.append(f"Diet requirement: {COOK_DIET_LABELS[diet]}.")
+            pref_txt = (" " + " ".join(prefs)) if prefs else ""
             prompt = (
                 f"Home fridge inventory: {inv}. Today is {_today().isoformat()}. "
                 f"Suggest 3 {cuisine} home-cooking dishes that use up the "
-                "soonest-expiring items first, mostly from this inventory. "
+                f"soonest-expiring items first, mostly from this inventory.{pref_txt} "
+                "Do NOT include basic household pantry staples or seasonings "
+                "(such as salt, pepper, water, cooking/olive oil, soy sauce, sugar, "
+                "butter, vinegar, garlic/onion powder, or basic spices) in missing. "
                 'Reply JSON only: {"recipes":[{"title":"","uses":["item"],'
                 '"missing":["item"],"steps":"2-3 short sentences"}]}')
             out = _gemini_text(prompt)
@@ -5413,9 +6813,93 @@ class Handler(BaseHTTPRequestHandler):
                     recipes.append({
                         "title": str(r["title"])[:120],
                         "uses": [str(x)[:60] for x in (r.get("uses") or [])[:10]],
-                        "missing": [str(x)[:60] for x in (r.get("missing") or [])[:10]],
-                        "steps": str(r.get("steps") or "")[:600]})
+                        "missing": _filter_pantry_basics(r.get("missing") or []),
+                        "steps": str(r.get("steps") or "")[:600],
+                        "cuisine": cuisine,
+                        "meal_style": meal_style,
+                        "diet": diet,
+                    })
             return self._json({"recipes": recipes})
+        if path == "/api/ai-sort":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            prompt_text = str(d.get("prompt") or "").strip()
+            if not prompt_text:
+                return self._json({"error": "prompt required"}, 400)
+            if len(prompt_text) > 200:
+                return self._json({"error": "prompt too long (max 200 chars)"}, 400)
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT id, name, qty, unit, location, expiry, kind, added "
+                    "FROM items ORDER BY (expiry=''), expiry, name COLLATE NOCASE"
+                ).fetchall()
+            if not rows:
+                return self._json({"ids": [], "source": "local",
+                                   "reason": "Inventory is empty", "prompt": prompt_text})
+            valid_ids = [r["id"] for r in rows]
+            valid_set = set(valid_ids)
+            inv_lines = "; ".join(
+                f"{r['id']}:{r['name']} ({r['location']}"
+                + (f", exp {r['expiry']}" if r["expiry"] else "")
+                + (", leftover" if r["kind"] == "cooked" else "")
+                + ")"
+                for r in rows[:100])
+            ai_prompt = (
+                f"Today is {_today().isoformat()}. User wants to sort their fridge items by: "
+                f'"{prompt_text}". Items (id:name): {inv_lines}. '
+                "Return all item IDs ordered from best match first to least relevant last. "
+                'Reply JSON only: {"ids":[1,2],"reason":"short 6-10 word summary"}')
+            out = _gemini_text(ai_prompt)
+            if isinstance(out, dict) and isinstance(out.get("ids"), list):
+                ranked = []
+                seen = set()
+                for x in out["ids"]:
+                    try:
+                        xi = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if xi in valid_set and xi not in seen:
+                        seen.add(xi)
+                        ranked.append(xi)
+                if ranked:
+                    for xi in valid_ids:
+                        if xi not in seen:
+                            ranked.append(xi)
+                    reason = str(out.get("reason") or f'AI sorted for "{prompt_text}"').strip()[:120]
+                    return self._json({"ids": ranked, "source": "ai",
+                                       "reason": reason, "prompt": prompt_text})
+            ranked, reason = _local_ai_sort(rows, prompt_text)
+            return self._json({"ids": ranked, "source": "local",
+                               "reason": reason, "prompt": prompt_text})
+        if path == "/api/cook-plan":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            title = str(d.get("title") or "").strip()[:120]
+            if not title:
+                return self._json({"error": "title required"}, 400)
+            uses = [str(x).strip()[:60] for x in (d.get("uses") or [])[:12] if str(x).strip()]
+            missing = _filter_pantry_basics(d.get("missing") or [])
+            steps = str(d.get("steps") or "").strip()[:800]
+            cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
+            meal_style = str(d.get("meal_style") or "any").strip().lower()
+            if meal_style not in COOK_STYLE_LABELS:
+                meal_style = "any"
+            diet = str(d.get("diet") or "none").strip().lower()
+            if diet not in COOK_DIET_LABELS:
+                diet = "none"
+            priority = 1 if d.get("priority") else 0
+            created = _now().strftime("%Y-%m-%d %H:%M")
+            with db() as conn:
+                cur = conn.execute(
+                    "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
+                    "cuisine, meal_style, diet, priority, created) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (title, json.dumps(uses), json.dumps(missing), steps,
+                     cuisine, meal_style, diet, priority, created))
+                conn.commit()
+                row = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cur.lastrowid,)).fetchone()
+            return self._json(_serialize_cook_plan(row), 201)
         if path == "/api/staples":
             d = self._body()
             if d is None:
@@ -5657,6 +7141,27 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(tmp, os.path.join(HERE, "password.txt"))
             PASSWORD = new
             return self._json({"ok": True})
+        if path == "/api/notes":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            text = re.sub(r"\s+", " ", str(d.get("text") or "")).strip()[:1000]
+            if not text:
+                return self._json({"error": "note text required"}, 400)
+            author = re.sub(r"\s+", " ", str(d.get("author") or "")).strip()[:40]
+            created = _now().strftime("%Y-%m-%d %H:%M")
+            with db() as conn:
+                cur = conn.execute(
+                    "INSERT INTO notes (text, author, created) VALUES (?,?,?)",
+                    (text, author, created),
+                )
+                conn.execute(
+                    "DELETE FROM notes WHERE id NOT IN "
+                    "(SELECT id FROM notes ORDER BY id DESC LIMIT 200)"
+                )
+                conn.commit()
+            return self._json({"id": cur.lastrowid, "text": text,
+                               "author": author, "created": created}, 201)
         if path == "/api/presets":
             d = self._body()
             if d is None:
@@ -5687,50 +7192,85 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
             return self._json({"id": cur.lastrowid}, 201)
         parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["api", "items"] and parts[2].isdigit() and parts[3] == "plan":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            item_id = int(parts[2])
+            clear_flag = bool(d.get("clear"))
+            try:
+                add_qty = 0.0 if clear_flag else float(d.get("qty", 0))
+            except (TypeError, ValueError):
+                return self._json({"error": "invalid quantity"}, 400)
+            if not math.isfinite(add_qty) or add_qty < 0 or add_qty > MAX_QTY:
+                return self._json({"error": "invalid quantity"}, 400)
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return self._json({"error": "not found"}, 404)
+                total = max(0.0, float(row["qty"] or 0))
+                cur_p = min(total, max(0.0, float(row["planned_qty"] or 0)))
+                if clear_flag or add_qty == 0:
+                    new_p = 0.0
+                    conn.execute("UPDATE items SET planned_qty=0 WHERE id=?", (item_id,))
+                    conn.execute("DELETE FROM cook_plan WHERE item_id=?", (item_id,))
+                    conn.commit()
+                    return self._json({"ok": True, "item_id": item_id, "qty": total,
+                                       "planned_qty": 0.0, "free_qty": total, "unit": row["unit"]})
+                rem = round(max(0.0, total - cur_p), 6)
+                if add_qty > rem + 1e-6:
+                    conn.rollback()
+                    return self._json({"error": f"Only {rem:g} available to add"}, 400)
+                new_p = round(min(total, cur_p + add_qty), 6)
+                conn.execute("UPDATE items SET planned_qty=? WHERE id=?", (new_p, item_id))
+                unit = row["unit"] or ""
+                qty_label = f"{new_p:g}" + (f" {unit}" if unit else "")
+                uses_json = json.dumps([f"{row['name']} ({qty_label})"])
+                existing = conn.execute(
+                    "SELECT id FROM cook_plan WHERE item_id=? ORDER BY id DESC LIMIT 1",
+                    (item_id,)).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE cook_plan SET uses_json=?, planned_qty=? WHERE id=?",
+                        (uses_json, new_p, existing["id"]))
+                    cp_id = existing["id"]
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
+                        "cuisine, meal_style, diet, priority, created, item_id, planned_qty) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (row["name"], uses_json, "[]",
+                         f"Planned {qty_label} from {row['location']}.",
+                         "any", "any", "none", 0, _now().strftime("%Y-%m-%d %H:%M"),
+                         item_id, new_p))
+                    cp_id = cur.lastrowid
+                conn.commit()
+            return self._json({
+                "ok": True, "item_id": item_id, "qty": total,
+                "planned_qty": new_p, "free_qty": round(max(0.0, total - new_p), 6),
+                "unit": unit, "cook_plan_id": cp_id,
+            })
         if len(parts) == 4 and parts[:2] == ["api", "shopping"] and parts[2].isdigit() and parts[3] == "bought":
+            body = self._body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+            if body is None:
+                return self._json({"error": "request too large"}, 413)
+            chosen_loc = str(body.get("location") or "").strip() if isinstance(body, dict) else ""
+            if chosen_loc and chosen_loc not in LOCATIONS:
+                return self._json({"error": "invalid fridge compartment"}, 400)
             with db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM shopping WHERE id=?", (int(parts[2]),)).fetchone()
                 if row is None:
                     conn.rollback()
                     return self._json({"error": "not found"}, 404)
-                preset = conn.execute(
-                    "SELECT * FROM presets WHERE name=? COLLATE NOCASE", (row["name"],)).fetchone()
-                prior = conn.execute(
-                    "SELECT * FROM items WHERE name=? COLLATE NOCASE "
-                    "ORDER BY id DESC LIMIT 1", (row["name"],)).fetchone()
-                if prior is None:
-                    prior = conn.execute(
-                        "SELECT * FROM history WHERE name=? COLLATE NOCASE "
-                        "ORDER BY id DESC LIMIT 1", (row["name"],)).fetchone()
-                # defaults by store section, refined by preset/prior item (fridge-only zones)
-                section_defaults = {
-                    "Produce": ("Crisper", 7), "Meat": ("Fridge", 3),
-                    "Seafood": ("Fridge", 2), "Dairy & Eggs": ("Fridge", 10),
-                    "Frozen": ("Freezer", 90), "Bakery": ("Fridge", 5),
-                    "Pantry": ("Fridge", 14), "Other": ("Fridge", 7)}
-                location, expiry_days = section_defaults.get(
-                    _section(row["name"]), ("Fridge", 7))
-                unit = row["unit"]
-                kind = None
-                if prior is not None:
-                    if prior["location"] in LOCATIONS:
-                        location = prior["location"]
-                    unit = unit or prior["unit"]
-                    try:
-                        kind = prior["kind"]
-                    except (IndexError, KeyError):
-                        kind = None
-                if preset is not None:
-                    if preset["location"] in LOCATIONS:
-                        location = preset["location"]
-                    unit = unit or preset["unit"]
-                    if preset["expiry_days"]:
-                        expiry_days = preset["expiry_days"]
+                location, expiry_days, def_unit, kind = _default_bought_location(conn, row["name"])
+                if chosen_loc:
+                    location = chosen_loc
+                unit = row["unit"] or def_unit
                 expiry = (_today() + timedelta(days=expiry_days)).isoformat() \
                     if expiry_days else ""
-                if kind not in ("raw", "cooked"):
-                    kind = "raw"
                 cur = conn.execute(
                     "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], unit, location, expiry,
@@ -5780,19 +7320,23 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"id": cur.lastrowid}, 201)
 
     def _do_login(self):
+        self._req_actor = "Login"
         stamp = self._take_attempt()
         if stamp is None:
+            self._req_actor = "Login (rate-limited)"
             return self._login("Too many tries. Wait 5 minutes.")
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
         if n < 0 or n > MAX_BODY:
+            self._req_actor = "Login (too large)"
             return self._login("Request too large.")
         form = parse_qs(self._read(n).decode(errors="replace"))
         given = (form.get("password") or [""])[0]
         if PASSWORD and hmac.compare_digest(given.encode(), PASSWORD.encode()):
             self._release_attempt(stamp)
+            self._req_actor = "Login OK"
             exp = int(time.time()) + COOKIE_DAYS * 86400
             cookie = (f"fridge_auth={exp}.{_token(exp)}; Path=/; "
                       f"Max-Age={COOKIE_DAYS * 86400}; HttpOnly; SameSite=Lax"
@@ -5801,6 +7345,7 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(303, "text/plain", 0,
                           {"Location": "/", "Set-Cookie": cookie})
             return
+        self._req_actor = "Login Failed"
         time.sleep(1)
         return self._login("Wrong password.")
 
@@ -5808,6 +7353,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._json({"error": "login required"}, 401)
         parts = urlparse(self.path).path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["api", "cook-plan"] and parts[2].isdigit():
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            with db() as conn:
+                row = conn.execute("SELECT priority FROM cook_plan WHERE id=?", (int(parts[2]),)).fetchone()
+                if row is None:
+                    return self._json({"error": "not found"}, 404)
+                prio = (1 if d["priority"] else 0) if "priority" in d else (0 if row["priority"] else 1)
+                conn.execute("UPDATE cook_plan SET priority=? WHERE id=?", (prio, int(parts[2])))
+                conn.commit()
+            return self._json({"ok": True, "priority": prio})
         if len(parts) != 3 or parts[:2] != ["api", "items"] or not parts[2].isdigit():
             return self._json({"error": "not found"}, 404)
         d = self._body()
@@ -5819,8 +7376,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "name required"}, 400)
             with db() as conn:
                 cur = conn.execute(
-                    "UPDATE items SET name=?, qty=?, unit=?, location=?, expiry=?, kind=? WHERE id=?",
-                    row[:5] + (row[6], int(parts[2])))
+                    "UPDATE items SET name=?, qty=?, unit=?, location=?, expiry=?, kind=?, "
+                    "planned_qty=MIN(planned_qty, ?) WHERE id=?",
+                    row[:5] + (row[6], row[1], int(parts[2])))
                 conn.commit()
             if cur.rowcount == 0:
                 return self._json({"error": "not found"}, 404)
@@ -5843,8 +7401,10 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             delta = 0.0
         with db() as conn:
-            conn.execute("UPDATE items SET qty = MIN(MAX(qty + ?, 0), ?) WHERE id = ?",
-                         (delta, MAX_QTY, int(parts[2])))
+            conn.execute(
+                "UPDATE items SET qty = MIN(MAX(qty + ?, 0), ?), "
+                "planned_qty = MIN(planned_qty, MIN(MAX(qty + ?, 0), ?)) WHERE id = ?",
+                (delta, MAX_QTY, delta, MAX_QTY, int(parts[2])))
             conn.commit()
         _check_staples()
         self._json({"ok": True})
@@ -5878,8 +7438,50 @@ class Handler(BaseHTTPRequestHandler):
                 if os.path.exists(p):
                     os.remove(p)
             return self._json({"ok": True})
-        if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"], ["api", "staples"]) and parts[2].isdigit():
-            table = {"presets": "presets", "shopping": "shopping", "staples": "staples"}[parts[1]]
+        if parts == ["api", "logs"]:
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            with db() as conn:
+                conn.execute("DELETE FROM api_logs")
+                conn.commit()
+            return self._json({"ok": True})
+        if len(parts) == 3 and parts[:2] == ["api", "cook-plan"] and parts[2].isdigit():
+            cooked = (parse_qs(urlparse(self.path).query).get("cooked") or ["0"])[0] == "1"
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cp = conn.execute("SELECT * FROM cook_plan WHERE id=?", (int(parts[2]),)).fetchone()
+                if cp and cp["item_id"] and float(cp["planned_qty"] or 0) > 0:
+                    pq = float(cp["planned_qty"] or 0)
+                    it = conn.execute("SELECT * FROM items WHERE id=?", (cp["item_id"],)).fetchone()
+                    if it:
+                        cur_q = float(it["qty"] or 0)
+                        new_p = round(max(0.0, float(it["planned_qty"] or 0) - pq), 6)
+                        if cooked:
+                            new_q = round(max(0.0, cur_q - pq), 6)
+                            if new_q <= 0:
+                                today = _today().isoformat()
+                                wasted = 1 if (it["expiry"] and it["expiry"] < today) else 0
+                                conn.execute(
+                                    "INSERT INTO history (name, qty, unit, location, expiry, added,"
+                                    " removed, reason, wasted, canonical, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                    (it["name"], cur_q, it["unit"], it["location"],
+                                     it["expiry"], it["added"], today, "used_up", wasted,
+                                     it["canonical"] if "canonical" in it.keys() else "",
+                                     it["kind"] if "kind" in it.keys() and it["kind"] == "cooked" else "raw"))
+                                conn.execute("DELETE FROM items WHERE id=?", (it["id"],))
+                            else:
+                                conn.execute(
+                                    "UPDATE items SET qty=?, planned_qty=MIN(?, ?) WHERE id=?",
+                                    (new_q, new_p, new_q, it["id"]))
+                        else:
+                            conn.execute("UPDATE items SET planned_qty=? WHERE id=?", (new_p, it["id"]))
+                conn.execute("DELETE FROM cook_plan WHERE id=?", (int(parts[2]),))
+                conn.commit()
+            if cooked:
+                _check_staples()
+            return self._json({"ok": True})
+        if len(parts) == 3 and parts[:2] in (["api", "presets"], ["api", "shopping"], ["api", "staples"], ["api", "notes"]) and parts[2].isdigit():
+            table = {"presets": "presets", "shopping": "shopping", "staples": "staples", "notes": "notes"}[parts[1]]
             with db() as conn:
                 conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(parts[2]),))
                 conn.commit()

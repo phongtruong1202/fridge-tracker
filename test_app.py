@@ -62,7 +62,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         app._scan_attempts.clear()
         with app.db() as conn:
             for table in ("items", "shopping", "staples", "history", "learned_names",
-                          "canonical_map", "settings", "push_subs"):
+                          "canonical_map", "settings", "push_subs", "notes", "api_logs"):
                 conn.execute(f"DELETE FROM {table}")
             conn.commit()
         backup_dir = Path(app.BACKUP_DIR)
@@ -374,7 +374,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.36")
+        self.assertEqual(app.APP_VERSION, "5.37")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -583,13 +583,13 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertIn('<div id="info-tip" role="tooltip" aria-live="polite">', app.PAGE)
         expected_tips = [
             "scan", "photo", "barcode", "iconPhoto", "savePreset",
-            "quickAdd", "receipt", "cook", "genIcon", "need", "bought",
+            "quickAdd", "receipt", "cook", "genIcon", "bought",
         ]
         for key in expected_tips:
             self.assertIn(f"{key}:[", app.PAGE)
             self.assertIn(f'data-tip="{key}"', app.PAGE)
         # Ensure expand-head buttons do not nest <button> inside <button>.
-        for hid, tip in [("quick-head", "quickAdd"), ("receipt-head", "receipt"), ("cook-head", "cook")]:
+        for hid, tip in [("quick-head", "quickAdd"), ("receipt-head", "receipt")]:
             idx = app.PAGE.index(f'id="{hid}"')
             end_btn = app.PAGE.index("</button>", idx)
             tip_idx = app.PAGE.index(f'data-tip="{tip}"', idx)
@@ -604,8 +604,10 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
 
     def test_v533_fridge_doors_effects_audio_and_guards(self):
         style = app.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
-        # Close Fridge & Sound Mute header controls + My Fridge header + Inventory fridge SVG.
-        self.assertIn(">🧊 My Fridge</h1>", app.PAGE)
+        # Close Fridge, Sound Mute & Theme header pill + My Fridge header + Inventory fridge SVG.
+        self.assertIn(">My Fridge</h1>", app.PAGE)
+        self.assertIn('class="hdr-logo"', app.PAGE)
+        self.assertIn('id="theme-btn"', app.PAGE)
         self.assertIn('id="tab-inv" class="on" onclick="show(\'inv\')"><span class="t-ico"><svg ', app.PAGE)
         self.assertIn('id="close-door-btn"', app.PAGE)
         self.assertIn("onclick=\"closeDoors()\"", app.PAGE)
@@ -842,7 +844,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                 os.environ["FRIDGE_VOSK_MODEL"] = prev_env
 
     def test_v534_inventory_voice_search_ui_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.36")
+        self.assertEqual(app.APP_VERSION, "5.37")
         # Inventory mic button must run Voice Search in place, NOT switch to +Add.
         self.assertIn(
             'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
@@ -867,14 +869,15 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(app.LOCATIONS, ("Freezer", "Fridge", "Crisper", "Door"))
         # Add/filter selectors must only offer fridge compartments (with icons) and raw/cooked kinds.
         loc_sel = app.PAGE.split('id="location"', 1)[1].split("</select>", 1)[0]
-        flt_sel = app.PAGE.split('id="filter-loc"', 1)[1].split("</select>", 1)[0]
+        flt_zone = app.PAGE.split('id="sp-zone-pills"', 1)[1].split("</div>", 1)[0]
         kind_sel = app.PAGE.split('id="kind"', 1)[1].split("</select>", 1)[0]
         for zone, ico in (("Freezer", "❄️"), ("Fridge", "🧊"), ("Crisper", "🥬"), ("Door", "🚪")):
             self.assertIn(f'<option value="{zone}">{ico} {zone}</option>', loc_sel)
-            self.assertIn(f'<option value="{zone}">{ico} {zone}</option>', flt_sel)
+            self.assertIn(f'data-zone="{zone}"', flt_zone)
+            self.assertIn(f"{ico} {zone}", flt_zone)
         for non_fridge in ("Pantry", "Counter", "Cabinet", "Bathroom", "Household"):
             self.assertNotIn(non_fridge, loc_sel)
-            self.assertNotIn(non_fridge, flt_sel)
+            self.assertNotIn(non_fridge, flt_zone)
         self.assertNotIn("household", kind_sel)
         self.assertIn('<option value="raw">🥕 Fresh</option>', kind_sel)
         self.assertIn('<option value="cooked">🍱 Cooked / Leftover</option>', kind_sel)
@@ -902,31 +905,34 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertIn('class="photo-btn" id="receipt-head"', scan_grid)
         self.assertIn("📷 Scan receipt", scan_panel)
         self.assertIn("🖼️ Upload from Photo/File", scan_panel)
-        # Fridge View Side-by-Side Spotlight, exact expiry date helper, and inline non-overlapping (i) icons.
+        # Fridge View Side-by-Side Spotlight, unified expiry pill, Date added popover, Move dropdown, and compartment hint.
         for tok in (
             ".shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))",
             "grid-column:2 / -1",
             "spotlight-block",
+            'class="st-ico-btn"',
             'class="st-close"',
+            'class="st-added-wrap"',
+            'class="st-move-trigger"',
+            'class="st-shop-btn"',
+            "Tap item for details",
             "function formatExactDate(",
             "function detailExpiryHtml(",
             "No expiry date",
-            ".shelf-tray .info-pair>button:not(.info-btn){padding-right:16px}",
-            ".shelf-tray .info-pair .info-btn{position:absolute;top:-7px;right:-7px",
         ):
             self.assertIn(tok, app.PAGE)
-        # Immersive Fridge View, closed-door HUD + sticky note, and 1-tap zone move hooks.
+        # Immersive Fridge View, closed-door HUD + sticky note, compact view toggle, and 1-tap zone move hooks.
         for tok in (
-            'id="door-hud"', 'id="door-note"', 'id="view-btn-fridge"', 'id="view-btn-list"',
+            'id="door-hud"', 'id="door-note"', 'id="view-toggle-btn"', 'id="sort-menu-btn"',
             "fridge-cab", "fridge-led", "shelf-ledge", "door-rail", "drawer-grip",
-            "function setInvView(", "function moveZone(", "function editDoorNote(",
+            "function setInvView(", "function toggleInvView(", "function moveZone(", "function editDoorNote(",
             "function toggleTempUnit(", "function quickAddZone(", "function resetFilters(",
             ":focus-visible", "Non-fridge (cleanup)",
         ):
             self.assertIn(tok, app.PAGE)
-        # Uniform SVG icons across all 4 bottom nav tabs & no one-sided cooked stripe border.
+        # Uniform SVG icons across all 5 bottom nav tabs & no one-sided cooked stripe border.
         tabs_html = app.PAGE.split('<div class="tabs">', 1)[1].split("</div>", 1)[0]
-        self.assertEqual(tabs_html.count("<svg "), 4)
+        self.assertEqual(tabs_html.count("<svg "), 5)
         self.assertNotIn("border-left:5px solid #f97316", app.PAGE)
 
         # Spoken parser understands Crisper drawer.
@@ -1055,6 +1061,258 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(sal["location"], "Freezer")
         self.assertEqual(sal["kind"], "cooked")
         self.assertEqual(sal["expiry_days"], 30)
+
+    def test_v537_cook_clear_notes_api_logs_and_settings_layout(self):
+        # Cook clear button + finally guard.
+        self.assertIn('id="cook-clear-btn"', app.PAGE)
+        self.assertIn("function clearCook()", app.PAGE)
+        self.assertIn("Clear suggestions", app.PAGE)
+
+        # Settings layout: everyday items outside #dev-tools-box; admin/dev tools grouped inside.
+        view_set = app.PAGE.split('id="view-set"', 1)[1].split("</main>", 1)[0]
+        before_dev, dev_box = view_set.split('id="dev-tools-box"', 1)
+        for everyday in ("Appearance", "Photos &amp; Door Magnets", "Expiry notifications", "Staples", 'id="notes-head"'):
+            self.assertIn(everyday, before_dev)
+        for dev_item in ('id="logs-head"', 'id="hist-head"', "Data &amp; backups", "Time zone", "Change password"):
+            self.assertIn(dev_item, dev_box)
+
+        # Feedback / Notes CRUD + auth + validation.
+        self.assertEqual(self.request("GET", "/api/notes", headers={"Cookie": ""})[0], 401)
+        self.assertEqual(self.request("POST", "/api/notes", {"text": "   "})[0], 400)
+        st, _, body = self.request("POST", "/api/notes", {"text": "Add dark mode contrast check", "author": "Phong"})
+        self.assertEqual(st, 201, body)
+        note = json.loads(body)
+        self.assertEqual(note["text"], "Add dark mode contrast check")
+        self.assertEqual(note["author"], "Phong")
+        st, _, body = self.request("GET", "/api/notes")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(json.loads(body)), 1)
+        self.assertEqual(self.request("DELETE", f"/api/notes/{note['id']}")[0], 200)
+        self.assertEqual(json.loads(self.request("GET", "/api/notes")[2]), [])
+
+        # API Call Logs: cookie-only admin route, logs Browser / API Token / Unauthenticated without secrets.
+        app.API_TOKEN = "super-secret-token-xyz"
+        self.assertEqual(self.request("GET", "/api/logs", headers={"Cookie": ""})[0], 401)
+        self.assertEqual(
+            self.request("GET", "/api/logs", headers={"Authorization": "Bearer super-secret-token-xyz"})[0], 403)
+        self.assertEqual(
+            self.request("DELETE", "/api/logs", headers={"Authorization": "Bearer super-secret-token-xyz"})[0], 403)
+
+        # Trigger calls from Browser, Shortcuts API Token, and Unauthenticated client.
+        self.request("GET", "/api/items", headers={"User-Agent": "Mozilla/5.0 (iPhone)"})
+        self.request("GET", "/api/items", headers={
+            "Authorization": "Bearer super-secret-token-xyz",
+            "User-Agent": "BackgroundShortcutRunner/1.0 CFNetwork",
+        })
+        self.request("GET", "/api/items", headers={"Cookie": "", "User-Agent": "curl/8.0"})
+
+        st, _, body = self.request("GET", "/api/logs")
+        self.assertEqual(st, 200)
+        # Ensure secrets are NEVER persisted or returned in logs.
+        self.assertNotIn("super-secret-token-xyz", body.decode("utf-8"))
+        self.assertNotIn("test-password-123", body.decode("utf-8"))
+        logs = json.loads(body)["logs"]
+        # GET /api/logs must not spam itself.
+        self.assertFalse(any(l["method"] == "GET" and l["path"] == "/api/logs" for l in logs))
+        actors_clients = {(l["actor"], l["client"], l["status"]) for l in logs if l["path"] == "/api/items"}
+        self.assertIn(("Browser", "iPhone", 200), actors_clients)
+        self.assertIn(("API Token", "Shortcuts", 200), actors_clients)
+        self.assertIn(("Unauthenticated", "curl", 401), actors_clients)
+
+        # Filter by actor & errors.
+        tok_logs = json.loads(self.request("GET", "/api/logs?actor=API%20Token")[2])["logs"]
+        self.assertTrue(len(tok_logs) >= 1 and all(l["actor"] == "API Token" for l in tok_logs))
+        err_logs = json.loads(self.request("GET", "/api/logs?status=err")[2])["logs"]
+        self.assertTrue(len(err_logs) >= 1 and all(l["status"] >= 400 for l in err_logs))
+
+        # Clear logs via cookie auth.
+        self.assertEqual(self.request("DELETE", "/api/logs")[0], 200)
+        after_clear = json.loads(self.request("GET", "/api/logs")[2])["logs"]
+        # Only the DELETE /api/logs itself (or empty) remains — prior /api/items calls are gone.
+        self.assertFalse(any(l["path"] == "/api/items" for l in after_clear))
+
+    def test_v537_ai_sort_cook_plan_bought_zone_and_ui_upgrade(self):
+        # 1. UI guards: +Add uniform field geometry, Settings chevron single-rotation, Spotlight Icon relocated, Search/Sort/Cook Plan markup.
+        self.assertIn(".add-form input,.add-form select{height:46px;font-size:16px", app.PAGE)
+        self.assertNotIn("btn.querySelector('.chevron').textContent=open?'▼':'▶'", app.PAGE)
+        self.assertIn(".setting-body{padding:10px 0 14px}", app.PAGE)
+        self.assertIn('id="edit-genicon-wrap"', app.PAGE)
+        tray_src = app.PAGE.split("const trayHtml=(i,showThumb)=>{", 1)[1].split("const tileHtml=i=>", 1)[0]
+        self.assertNotIn("genIcon(", tray_src)
+        self.assertNotIn("🎨 Icon", tray_src)
+        self.assertIn("const listRowHtml=i=>{", app.PAGE)
+        self.assertIn("trayHtml(i,true)", app.PAGE)
+        self.assertIn("fzone-ico", app.PAGE)
+        for tok in (
+            'id="search-suggest"', 'id="sort-popover"', 'id="ai-sort-input"',
+            'id="ai-sort-banner"', 'id="tab-cook"', 'id="view-cook"',
+            'id="cook-style"', 'id="cook-diet"', 'id="cook-plan-list"',
+            "SEARCH_HINTS", "toggleThemeQuick()", "confirmBought(", "saveToCookPlan(",
+        ):
+            self.assertIn(tok, app.PAGE)
+
+        # 2. Shopping Bought custom compartment override + default_location metadata.
+        st, _, body = self.request("POST", "/api/shopping", {"name": "Ice Cream", "qty": 1})
+        self.assertEqual(st, 201)
+        shop_id = json.loads(body)["id"]
+        shop_rows = json.loads(self.request("GET", "/api/shopping")[2])
+        self.assertEqual(shop_rows[0]["default_location"], "Freezer")
+        # Invalid location rejected with 400.
+        self.assertEqual(
+            self.request("POST", f"/api/shopping/{shop_id}/bought", {"location": "Pantry"})[0], 400)
+        # Valid explicit location override respected.
+        st, _, body = self.request("POST", f"/api/shopping/{shop_id}/bought", {"location": "Door"})
+        self.assertEqual(st, 201, body)
+        self.assertEqual(json.loads(body)["location"], "Door")
+
+        # 3. AI Custom Sort (/api/ai-sort): auth, CSRF, validation, 0 DB writes, local fallback & Gemini path.
+        self.assertEqual(
+            self.request("POST", "/api/ai-sort", {"prompt": "high protein"}, headers={"Cookie": ""})[0], 401)
+        self.assertEqual(
+            self.request("POST", "/api/ai-sort", {"prompt": "high protein"},
+                         headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/ai-sort", {"prompt": "   "})[0], 400)
+        self.assertEqual(self.request("POST", "/api/ai-sort", {"prompt": "x" * 201})[0], 400)
+
+        id_lettuce = json.loads(self.request(
+            "POST", "/api/items", {"name": "Romaine Lettuce", "qty": 1, "location": "Crisper", "expiry": "2027-01-20"})[2])["id"]
+        id_chicken = json.loads(self.request(
+            "POST", "/api/items", {"name": "Chicken Breast", "qty": 2, "location": "Fridge", "expiry": "2027-01-15"})[2])["id"]
+        with app.db() as conn:
+            before_cnt = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+
+        prev_gemini = app._gemini_text
+        try:
+            # Offline / no-Gemini fallback
+            app._gemini_text = lambda prompt: None
+            st, _, body = self.request("POST", "/api/ai-sort", {"prompt": "High protein dinner"})
+            self.assertEqual(st, 200, body)
+            got = json.loads(body)
+            self.assertEqual(got["source"], "local")
+            self.assertLess(got["ids"].index(id_chicken), got["ids"].index(id_lettuce))
+
+            # Gemini-powered ranking path
+            app._gemini_text = lambda prompt: {"ids": [id_lettuce, id_chicken], "reason": "Salad first"}
+            st, _, body = self.request("POST", "/api/ai-sort", {"prompt": "Light salad"})
+            self.assertEqual(st, 200, body)
+            got_ai = json.loads(body)
+            self.assertEqual(got_ai["source"], "ai")
+            self.assertEqual(got_ai["ids"][:2], [id_lettuce, id_chicken])
+            self.assertEqual(got_ai["reason"], "Salad first")
+        finally:
+            app._gemini_text = prev_gemini
+
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], before_cnt)
+
+        # 4. Cook endpoint: pantry basics stripped from missing + meal_style & diet forwarded in prompt.
+        seen_prompts = []
+        prev_gemini = app._gemini_text
+        try:
+            def fake_cook_gemini(prompt):
+                seen_prompts.append(prompt)
+                return {"recipes": [{
+                    "title": "Lemongrass Chicken Bowl",
+                    "uses": ["Chicken Breast", "Romaine Lettuce"],
+                    "missing": [
+                        "salt", "black pepper", "1 tsp salt", "olive oil",
+                        "salt & pepper", "water", "soy sauce", "muối",
+                        "lemongrass", "coconut milk",
+                    ],
+                    "steps": "Sear chicken with lemongrass and serve over greens.",
+                }]}
+            app._gemini_text = fake_cook_gemini
+            st, _, body = self.request("POST", "/api/cook", {
+                "cuisine": "Vietnamese",
+                "meal_style": "high-protein",
+                "diet": "low-carb",
+            })
+            self.assertEqual(st, 200, body)
+            rec = json.loads(body)["recipes"][0]
+            self.assertEqual(rec["missing"], ["lemongrass", "coconut milk"])
+            self.assertIn("high-protein", seen_prompts[0])
+            self.assertIn("low-carb / keto", seen_prompts[0])
+            self.assertIn("Do NOT include basic household pantry staples", seen_prompts[0])
+        finally:
+            app._gemini_text = prev_gemini
+
+        # 5. Cook Plan CRUD + priority sort order + bootstrap inclusion.
+        self.assertEqual(self.request("GET", "/api/cook-plan", headers={"Cookie": ""})[0], 401)
+        self.assertEqual(self.request("POST", "/api/cook-plan", {"title": "   "})[0], 400)
+        st, _, b1 = self.request("POST", "/api/cook-plan", {
+            "title": "Regular Stir Fry",
+            "uses": ["Chicken Breast"],
+            "missing": ["salt", "ginger"],
+            "steps": "Cook fast.",
+            "cuisine": "Vietnamese",
+            "meal_style": "quick",
+            "diet": "gluten-free",
+            "priority": 0,
+        })
+        self.assertEqual(st, 201, b1)
+        p1 = json.loads(b1)
+        self.assertEqual(p1["missing"], ["ginger"])
+        self.assertEqual(p1["priority"], 0)
+
+        st, _, b2 = self.request("POST", "/api/cook-plan", {
+            "title": "Priority Salmon",
+            "uses": ["Salmon"],
+            "missing": ["dill"],
+            "steps": "Pan sear.",
+            "priority": 1,
+        })
+        self.assertEqual(st, 201, b2)
+        p2 = json.loads(b2)
+        # Priority item must appear first in GET /api/cook-plan and /api/bootstrap.
+        plan = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual([x["id"] for x in plan[:2]], [p2["id"], p1["id"]])
+        boot = json.loads(self.request("GET", "/api/bootstrap")[2])
+        self.assertEqual([x["id"] for x in boot["cook_plan"][:2]], [p2["id"], p1["id"]])
+
+        # Toggle priority on p1 -> now p1 is priority=1.
+        st, _, pt = self.request("PATCH", f"/api/cook-plan/{p1['id']}", {})
+        self.assertEqual(st, 200, pt)
+        self.assertEqual(json.loads(pt)["priority"], 1)
+
+        # Delete both.
+        self.assertEqual(self.request("DELETE", f"/api/cook-plan/{p1['id']}")[0], 200)
+        self.assertEqual(self.request("DELETE", f"/api/cook-plan/{p2['id']}")[0], 200)
+        self.assertEqual(json.loads(self.request("GET", "/api/cook-plan")[2]), [])
+
+        # 6. Reserve inventory item quantity into Cook Plan (2 -> "1 + 1" right-side yellow, note format, inline Edit, Type label).
+        for tok in ("st-plan-btn", "st-plan-pop", "qty-plan-num", "plan-note-btn", "plan-note-pop",
+                    "confirmAddToPlan(", "reserved for cooking.", "startInlineEdit(", "saveInlineEdit(",
+                    '<label for="kind">Type</label>'):
+            self.assertIn(tok, app.PAGE)
+        self.assertNotIn('<label for="kind">Prep</label>', app.PAGE)
+        self.assertEqual(
+            self.request("POST", f"/api/items/{id_chicken}/plan", {"qty": 1}, headers={"Cookie": ""})[0], 401)
+        # Reject exceeding available qty (chicken has qty=2).
+        self.assertEqual(self.request("POST", f"/api/items/{id_chicken}/plan", {"qty": 5})[0], 400)
+        st, _, pb = self.request("POST", f"/api/items/{id_chicken}/plan", {"qty": 1})
+        self.assertEqual(st, 200, pb)
+        res = json.loads(pb)
+        self.assertEqual(res["qty"], 2.0)
+        self.assertEqual(res["planned_qty"], 1.0)
+        self.assertEqual(res["free_qty"], 1.0)
+        # Item reflects planned_qty=1 and Cook Plan contains the linked entry.
+        inv_chicken = [x for x in json.loads(self.request("GET", "/api/items")[2]) if x["id"] == id_chicken][0]
+        self.assertEqual(inv_chicken["planned_qty"], 1.0)
+        cp_rows = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual(len(cp_rows), 1)
+        self.assertEqual(cp_rows[0]["item_id"], id_chicken)
+        self.assertEqual(cp_rows[0]["planned_qty"], 1.0)
+        # Removing from Cook Plan without cooked=1 releases planned_qty back to 0.
+        self.assertEqual(self.request("DELETE", f"/api/cook-plan/{cp_rows[0]['id']}")[0], 200)
+        inv_after_unplan = [x for x in json.loads(self.request("GET", "/api/items")[2]) if x["id"] == id_chicken][0]
+        self.assertEqual(inv_after_unplan["planned_qty"], 0.0)
+        self.assertEqual(inv_after_unplan["qty"], 2.0)
+        # Adding 1 again and deleting with cooked=1 deducts 1 from total qty (2 -> 1) and resets planned_qty to 0.
+        cp_id2 = json.loads(self.request("POST", f"/api/items/{id_chicken}/plan", {"qty": 1})[2])["cook_plan_id"]
+        self.assertEqual(self.request("DELETE", f"/api/cook-plan/{cp_id2}?cooked=1")[0], 200)
+        inv_after_cook = [x for x in json.loads(self.request("GET", "/api/items")[2]) if x["id"] == id_chicken][0]
+        self.assertEqual(inv_after_cook["qty"], 1.0)
+        self.assertEqual(inv_after_cook["planned_qty"], 0.0)
 
 
 if __name__ == "__main__":
