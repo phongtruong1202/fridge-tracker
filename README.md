@@ -10,13 +10,12 @@ avoid waste with expiry tracking, and know what to cook with.
 ## Features
 
 **Inventory**
-- Grouped by location — Fridge, Freezer, Door, Pantry, Counter, Cabinet,
-  Bathroom, Household — each group collapsible
-- Item kinds with color coding: 🥬 raw, 🍲 cooked leftover (orange),
-  🧴 household/non-food (grey)
+- Immersive **🧊 Fridge View** (lit interior, glass shelves, icy Freezer, Crisper produce drawer, and Door bins) with a 1-tap toggle to **📋 List View**, plus 1-tap compartment transfer (`Move: Freezer / Fridge / Crisper / Door`)
+- Focused strictly on fridge compartments — **Freezer, Fridge, Crisper, Door** — each collapsible, with receipt import auto-unchecking non-fridge items
+- Item kinds with color coding: 🥬 raw and 🍲 cooked leftover (orange)
 - Expiry pills (📅 normal, ⏰ ≤3 days, ☠️ expired with pulsing red alert),
   an urgent strip (☠️ expired / ⏰ expiring soon, tap to filter),
-  search, location/kind filters, sort by expiry/name/recent
+  text & **🎙️ Voice Search** (with one-tap `✕` clear), compartment/kind filters, sort by expiry/name/recent
 - AI-generated icons (generated once per canonical item, cached and
   reused across brands/languages), emoji fallback, optional per-item photo, +/− quantity, edit, undo,
   duplicate-merge with confirmation, quantity-to-zero delete prompt
@@ -44,8 +43,7 @@ avoid waste with expiry tracking, and know what to cook with.
 **App experience**
 - Installable PWA (Home Screen icon, full screen) with **push
   notifications** for items expiring within 2 days
-- Splash screen over your background photo, tap animations,
-  refresh button with last-refresh time
+- Interactive 3D fridge doors with photo magnets, digital temperature & item status HUD, editable family **Door Sticky Note**, cold vapor & interior light effects, and procedural Web Audio door sounds (muteable)
 - 🌗 Dark mode (follows your phone, or force Light/Dark per device),
   glass cards over your photo, iOS-style bottom tab bar
 - Settings: appearance, background photo + dim, accent color, time zone,
@@ -77,6 +75,18 @@ sudo apt install -y python3-cryptography python3-pil tesseract-ocr zbar-tools
 ```
 
 (`python3-pil` is optional — enables 128px cached item thumbnails and resized AI icons.)
+
+Optional offline voice transcription (Vosk, lazy-loaded on first mic tap, ~150–200 MB RAM):
+
+```bash
+pip3 install --break-system-packages vosk
+cd ~/fridge-tracker
+wget https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip vosk-model-small-en-us-0.15.zip && mv vosk-model-small-en-us-0.15 vosk-model
+rm vosk-model-small-en-us-0.15.zip
+```
+
+Without Vosk installed, the app still runs normally and falls back to browser speech recognition (HTTPS) or keyboard dictation.
 
 1. Copy `app.py` and `fridge-tracker.service` to `~/fridge-tracker/`
    (edit the user/paths in the service file if yours differ).

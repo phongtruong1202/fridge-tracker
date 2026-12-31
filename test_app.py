@@ -12,10 +12,13 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import wave
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -98,7 +101,8 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertIn('value="${escAttr(it.name)}"', app.PAGE)
         self.assertIn("replace(/\"/g,'&quot;')", app.PAGE)
 
-    def test_bought_household_item_insert(self):
+    def test_bought_item_normalizes_to_fridge_zones(self):
+        # Legacy/non-fridge preset locations normalize safely into fridge-only zones & raw kind.
         with app.db() as conn:
             conn.execute(
                 "INSERT INTO presets(name,qty,unit,location,expiry_days) VALUES(?,?,?,?,?)",
@@ -106,14 +110,23 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
             cur = conn.execute(
                 "INSERT INTO shopping(name,qty,unit,added) VALUES(?,?,?,?)",
                 ("Bath Soap", 1, "bottle", app._today().isoformat()))
-            shopping_id = cur.lastrowid
+            soap_id = cur.lastrowid
+            cur2 = conn.execute(
+                "INSERT INTO shopping(name,qty,unit,added) VALUES(?,?,?,?)",
+                ("Fresh Spinach", 1, "bag", app._today().isoformat()))
+            spinach_id = cur2.lastrowid
             conn.commit()
-        status, _, body = self.request("POST", f"/api/shopping/{shopping_id}/bought", {})
+        status, _, body = self.request("POST", f"/api/shopping/{soap_id}/bought", {})
         self.assertEqual(status, 201, body)
+        status2, _, body2 = self.request("POST", f"/api/shopping/{spinach_id}/bought", {})
+        self.assertEqual(status2, 201, body2)
         with app.db() as conn:
             row = conn.execute(
                 "SELECT name, location, kind FROM items WHERE name='Bath Soap'").fetchone()
-        self.assertEqual(tuple(row), ("Bath Soap", "Bathroom", "household"))
+            row2 = conn.execute(
+                "SELECT name, location, kind FROM items WHERE name='Fresh Spinach'").fetchone()
+        self.assertEqual(tuple(row), ("Bath Soap", "Fridge", "raw"))
+        self.assertEqual(tuple(row2), ("Fresh Spinach", "Crisper", "raw"))
 
     def test_shopping_section_and_word_boundaries(self):
         self.assertEqual(app._section("rice"), "Pantry")
@@ -361,7 +374,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.33")
+        self.assertEqual(app.APP_VERSION, "5.34")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -701,11 +714,227 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
     def test_v533_voice_draft_ui_guards(self):
         for tok in (
             'id="voice-draft"', 'id="voice-mic-btn"', 'id="voice-fill-btn"',
-            'id="quick-voice-btn"', 'data-tip="voiceDraft"', "voiceDraft:[",
+            'id="search-voice-btn"', 'data-tip="voiceDraft"', "voiceDraft:[",
             "window.SpeechRecognition||window.webkitSpeechRecognition",
             "window.isSecureContext", "/api/parse-item", "fillFromVoice()",
         ):
             self.assertIn(tok, app.PAGE)
+
+    def _sample_wav(self, samples=1600, rate=16000):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(b"\x00\x00" * samples)
+        return buf.getvalue()
+
+    def test_voice_endpoint_auth_singleton_and_search_mode(self):
+        wav_bytes = self._sample_wav()
+        wav_hdr = {"Content-Type": "audio/wav"}
+
+        # Auth & CSRF enforcement: unauthenticated -> 401, cross-origin -> 403.
+        status, _, _ = self.request(
+            "POST", "/api/voice?mode=search", wav_bytes,
+            headers={"Cookie": "", "Content-Type": "audio/wav"})
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            "POST", "/api/voice?mode=search", wav_bytes,
+            headers={"Origin": "https://evil.example", "Content-Type": "audio/wav"})
+        self.assertEqual(status, 403)
+
+        # Size cap (413) & empty/invalid WAV rejection (400).
+        status, _, _ = self.request(
+            "POST", "/api/voice?mode=search", b"",
+            headers={"Content-Length": str(app.MAX_VOICE_BYTES + 1), "Content-Type": "audio/wav"})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request("POST", "/api/voice?mode=search", b"", headers=wav_hdr)
+        self.assertEqual(status, 400)
+        status, _, _ = self.request("POST", "/api/voice?mode=search", b"not-a-wav", headers=wav_hdr)
+        self.assertEqual(status, 400)
+
+        # Without Vosk/model installed, returns 501 with vosk_unavailable code.
+        prev_model = app._vosk_model_obj
+        prev_vosk = sys.modules.get("vosk")
+        prev_env = os.environ.get("FRIDGE_VOSK_MODEL")
+        try:
+            app._vosk_model_obj = None
+            os.environ.pop("FRIDGE_VOSK_MODEL", None)
+            sys.modules["vosk"] = None
+            status, _, body = self.request(
+                "POST", "/api/voice?mode=search", wav_bytes, headers=wav_hdr)
+            self.assertEqual(status, 501)
+            self.assertEqual(json.loads(body).get("code"), "vosk_unavailable")
+
+            # Mock Vosk with call counter to prove single lazy Model instance is reused.
+            created_models = []
+            transcripts = [
+                "  chicken thighs  ",
+                "two packs of chicken thighs in the freezer expires in 10 days",
+            ]
+            fake_vosk = types.ModuleType("vosk")
+            fake_vosk.SetLogLevel = lambda level: None
+
+            class FakeModel:
+                def __init__(self, path):
+                    self.path = path
+                    created_models.append(path)
+
+            class FakeRecognizer:
+                def __init__(self, model, rate):
+                    self.model = model
+                    self.rate = rate
+                    self._text = transcripts.pop(0) if transcripts else ""
+
+                def AcceptWaveform(self, chunk):
+                    return False
+
+                def FinalResult(self):
+                    return json.dumps({"text": self._text})
+
+            fake_vosk.Model = FakeModel
+            fake_vosk.KaldiRecognizer = FakeRecognizer
+            sys.modules["vosk"] = fake_vosk
+
+            model_dir = self.root / "vosk-model"
+            model_dir.mkdir(exist_ok=True)
+            os.environ["FRIDGE_VOSK_MODEL"] = str(model_dir)
+
+            with app.db() as conn:
+                before_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+
+            # 1) Search mode: transcribe-only, skips item parsing, 0 SQLite writes.
+            status, _, body = self.request(
+                "POST", "/api/voice?mode=search", wav_bytes, headers=wav_hdr)
+            self.assertEqual(status, 200, body)
+            got_search = json.loads(body)
+            self.assertEqual(got_search, {"text": "chicken thighs"})
+            self.assertNotIn("draft", got_search)
+
+            # 2) Draft mode: reuses SAME Vosk Model instance, parses draft, 0 SQLite writes.
+            status, _, body = self.request(
+                "POST", "/api/voice?mode=draft&today=2026-12-30", wav_bytes, headers=wav_hdr)
+            self.assertEqual(status, 200, body)
+            got_draft = json.loads(body)
+            self.assertEqual(
+                got_draft["text"],
+                "two packs of chicken thighs in the freezer expires in 10 days")
+            self.assertEqual(got_draft["draft"]["name"], "chicken thighs")
+            self.assertEqual(got_draft["draft"]["qty"], 2)
+            self.assertEqual(got_draft["draft"]["unit"], "pack")
+            self.assertEqual(got_draft["draft"]["location"], "Freezer")
+            self.assertEqual(got_draft["draft"]["expiry"], "2027-01-09")
+
+            # Verify singleton Vosk model (loaded once across both calls) & 0 DB writes.
+            self.assertEqual(len(created_models), 1)
+            with app.db() as conn:
+                after_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            self.assertEqual(after_count, before_count)
+        finally:
+            app._vosk_model_obj = prev_model
+            if prev_vosk is None:
+                sys.modules.pop("vosk", None)
+            else:
+                sys.modules["vosk"] = prev_vosk
+            if prev_env is None:
+                os.environ.pop("FRIDGE_VOSK_MODEL", None)
+            else:
+                os.environ["FRIDGE_VOSK_MODEL"] = prev_env
+
+    def test_v534_inventory_voice_search_ui_guards(self):
+        self.assertEqual(app.APP_VERSION, "5.34")
+        # Inventory mic button must run Voice Search in place, NOT switch to +Add.
+        self.assertIn(
+            'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
+            'aria-label="Voice search" title="Voice search"',
+            app.PAGE)
+        self.assertNotIn("openVoiceAdd", app.PAGE)
+        # Clear button, pure-JS 16kHz WAV encoder, shared /api/voice hook, and friendly error toast.
+        for tok in (
+            'id="search-clear"', "clearSearch()", "syncSearchClear()",
+            "function encodeWav16k(", "function recordVoice(",
+            "function startVoiceSearch()", "function startVoiceDraft()",
+            "/api/voice?", "Couldn't hear that — try again",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # Permissions-Policy must allow same-origin microphone for Voice Search & Voice Draft.
+        status, headers, _ = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        pp = headers.get("Permissions-Policy") or headers.get("permissions-policy") or ""
+        self.assertIn("microphone=(self)", pp)
+
+    def test_v534_fridge_only_zones_immersive_view_and_door_note(self):
+        self.assertEqual(app.LOCATIONS, ("Freezer", "Fridge", "Crisper", "Door"))
+        # Add/filter selectors must only offer fridge compartments and raw/cooked kinds.
+        loc_sel = app.PAGE.split('id="location"', 1)[1].split("</select>", 1)[0]
+        flt_sel = app.PAGE.split('id="filter-loc"', 1)[1].split("</select>", 1)[0]
+        kind_sel = app.PAGE.split('id="kind"', 1)[1].split("</select>", 1)[0]
+        for zone in ("Freezer", "Fridge", "Crisper", "Door"):
+            self.assertIn(f"<option>{zone}</option>", loc_sel)
+            self.assertIn(f"<option>{zone}</option>", flt_sel)
+        for non_fridge in ("Pantry", "Counter", "Cabinet", "Bathroom", "Household"):
+            self.assertNotIn(non_fridge, loc_sel)
+            self.assertNotIn(non_fridge, flt_sel)
+        self.assertNotIn("household", kind_sel)
+        # Immersive Fridge View, closed-door HUD + sticky note, and 1-tap zone move hooks.
+        for tok in (
+            'id="door-hud"', 'id="door-note"', 'id="view-btn-fridge"', 'id="view-btn-list"',
+            "fridge-cab", "fridge-led", "shelf-ledge", "door-rail", "drawer-grip",
+            "function setInvView(", "function moveZone(", "function editDoorNote(",
+            "function toggleTempUnit(", "function quickAddZone(", "function resetFilters(",
+            ":focus-visible", "Non-fridge (cleanup)",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # Uniform SVG icons across all 4 bottom nav tabs & no one-sided cooked stripe border.
+        tabs_html = app.PAGE.split('<div class="tabs">', 1)[1].split("</div>", 1)[0]
+        self.assertEqual(tabs_html.count("<svg "), 4)
+        self.assertNotIn("border-left:5px solid #f97316", app.PAGE)
+
+        # Spoken parser understands Crisper drawer.
+        status, _, body = self.request(
+            "POST", "/api/parse-item",
+            {"text": "2 bags of spinach in the crisper drawer expires in 5 days",
+             "today": "2026-12-30"})
+        self.assertEqual(status, 200)
+        got = json.loads(body)
+        self.assertEqual(got["location"], "Crisper")
+        self.assertEqual(got["name"], "spinach")
+
+        # 1-tap zone move via PATCH /api/items/<id> accepts valid zones and rejects non-fridge zones.
+        status, _, body = self.request(
+            "POST", "/api/items",
+            {"name": "Chicken Thighs", "qty": 2, "unit": "pack", "location": "Freezer"})
+        self.assertEqual(status, 201)
+        item_id = json.loads(body)["id"]
+        status, _, _ = self.request("PATCH", f"/api/items/{item_id}", {"location": "Pantry"})
+        self.assertEqual(status, 400)
+        status, _, _ = self.request("PATCH", f"/api/items/{item_id}", {"location": "Crisper"})
+        self.assertEqual(status, 200)
+        with app.db() as conn:
+            loc = conn.execute("SELECT location FROM items WHERE id=?", (item_id,)).fetchone()[0]
+        self.assertEqual(loc, "Crisper")
+
+        # Door sticky note persists via /api/settings (cookie-only) and returns in /api/bootstrap.
+        status, _, _ = self.request(
+            "POST", "/api/settings", {"door_note": "  Defrost chicken   tonight  "})
+        self.assertEqual(status, 200)
+        status, _, body = self.request("GET", "/api/bootstrap")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["settings"].get("door_note"), "Defrost chicken tonight")
+
+        # Receipt parser flags produce -> Crisper (fridge=True) and household/grocery -> fridge=False.
+        parsed = app.parse_receipt("PRODUCE\nSPINACH 2.99\nHOUSEHOLD\nPAPER TOWELS 8.99\n")
+        by_name = {p["name"]: p for p in parsed}
+        self.assertEqual(by_name["Spinach"]["location"], "Crisper")
+        self.assertTrue(by_name["Spinach"]["fridge"])
+        self.assertFalse(by_name["Paper Towels"]["fridge"])
+
+        # Bearer API token must not delete background or door photo (cookie-only admin routes).
+        app.API_TOKEN = "test-api-token"
+        for route in ("/api/background", "/api/door-photo"):
+            st, _, _ = self.request(
+                "DELETE", route, headers={"Authorization": "Bearer test-api-token"})
+            self.assertEqual(st, 403, route)
 
 
 if __name__ == "__main__":

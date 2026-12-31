@@ -22,6 +22,7 @@ import subprocess
 import threading
 import unicodedata
 import urllib.request
+import wave
 import zlib
 import hashlib
 import io
@@ -38,13 +39,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.33"
-APP_UPDATED = "2026-12-30 16:50 PST"
+APP_VERSION = "5.34"
+APP_UPDATED = "2026-12-30 18:05 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
 COOKIE_DAYS = 30
 MAX_BODY = 32768  # 32 KB; plenty for batch receipt uploads, safe for Pi RAM
+MAX_VOICE_BYTES = 1_000_000  # 1 MB cap (~31s of 16 kHz mono 16-bit WAV)
 MAX_BATCH = 100
 MAX_QTY = 100000
 _login_attempts = {}  # ip -> [timestamps of failed logins]
@@ -52,6 +54,9 @@ _login_lock = threading.Lock()
 _ocr_sem = threading.Semaphore(1)  # one tesseract/zbar at a time (Pi RAM)
 _ai_sem = threading.Semaphore(2)  # bound concurrent Gemini calls
 _thumb_sem = threading.Semaphore(1)  # one Pillow thumbnail decode at a time (Pi RAM)
+_voice_sem = threading.Semaphore(1)  # one Vosk recognizer at a time (Pi RAM)
+_vosk_lock = threading.Lock()
+_vosk_model_obj = None
 _scan_attempts = {}
 _scan_lock = threading.Lock()
 _db_ready = False
@@ -94,6 +99,9 @@ def _valid_bearer(header):
         hmac.compare_digest(token.strip().encode(), API_TOKEN.encode())
 
 
+LOCATIONS = ("Freezer", "Fridge", "Crisper", "Door")
+
+
 def _parse_item(d):
     """Validate and normalize a single item dict; returns tuple or None."""
     if not isinstance(d, dict):
@@ -108,14 +116,15 @@ def _parse_item(d):
     except (TypeError, ValueError):
         qty = 1.0
     unit = str(d.get("unit") or "").strip()[:20]
-    location = str(d.get("location") or "Fridge").strip()[:20] or "Fridge"
+    raw_loc = str(d.get("location") or "Fridge").strip()[:20]
+    location = raw_loc if raw_loc in LOCATIONS else "Fridge"
     expiry = str(d.get("expiry") or "").strip()[:10]
     try:
         datetime.strptime(expiry, "%Y-%m-%d")
     except ValueError:
         expiry = ""
     kind = str(d.get("kind") or "raw").lower()
-    if kind not in ("raw", "cooked", "household"):
+    if kind not in ("raw", "cooked"):
         kind = "raw"
     if kind == "cooked" and not expiry:
         expiry = (_today() + timedelta(days=3)).isoformat()
@@ -161,13 +170,12 @@ _SPOKEN_WEEKDAYS = {
     "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6,
 }
 _SPOKEN_LOCS = [
-    ("fridge door", "Door"), ("refrigerator door", "Door"), ("door", "Door"),
+    ("fridge door", "Door"), ("refrigerator door", "Door"), ("door bin", "Door"), ("door", "Door"),
     ("deep freeze", "Freezer"), ("freezer", "Freezer"),
+    ("crisper drawer", "Crisper"), ("produce drawer", "Crisper"),
+    ("veggie drawer", "Crisper"), ("vegetable drawer", "Crisper"), ("crisper", "Crisper"),
     ("refrigerator", "Fridge"), ("fridge", "Fridge"), ("cooler", "Fridge"),
-    ("pantry", "Pantry"), ("cupboard", "Pantry"),
-    ("kitchen counter", "Counter"), ("countertop", "Counter"), ("counter", "Counter"),
-    ("cabinet", "Cabinet"), ("bathroom", "Bathroom"), ("bath", "Bathroom"),
-    ("household", "Household"), ("laundry", "Household"),
+    ("main shelf", "Fridge"), ("top shelf", "Fridge"),
 ]
 _EXP_PREFIX = (
     r"(?:(?:expires?|expiring|expiry|best\s+before|best\s+by|good\s+(?:until|til|thru|through|for)|"
@@ -390,6 +398,68 @@ def parse_spoken_item(text, today=None):
     }
 
 
+def _find_vosk_model_dir():
+    candidates = [
+        os.environ.get("FRIDGE_VOSK_MODEL", "").strip(),
+        os.path.join(HERE, "vosk-model"),
+        os.path.join(HERE, "vosk-model-small-en-us-0.15"),
+    ]
+    for path in candidates:
+        if path and os.path.isdir(path):
+            return path
+    return ""
+
+
+def _vosk_model():
+    """Lazily load and reuse a single shared Vosk Model instance (zero duplicate RAM)."""
+    global _vosk_model_obj
+    if _vosk_model_obj is not None:
+        return _vosk_model_obj
+    with _vosk_lock:
+        if _vosk_model_obj is not None:
+            return _vosk_model_obj
+        try:
+            import vosk
+        except ImportError:
+            raise RuntimeError("vosk_unavailable")
+        model_dir = _find_vosk_model_dir()
+        if not model_dir:
+            raise RuntimeError("vosk_unavailable")
+        try:
+            vosk.SetLogLevel(-1)
+        except Exception:
+            pass
+        _vosk_model_obj = vosk.Model(model_dir)
+        return _vosk_model_obj
+
+
+def _transcribe_wav(raw_bytes):
+    """Validate a 16-bit mono PCM WAV and transcribe with the shared Vosk model."""
+    if not raw_bytes or len(raw_bytes) < 44 or len(raw_bytes) > MAX_VOICE_BYTES:
+        raise ValueError("invalid audio size")
+    try:
+        wf = wave.open(io.BytesIO(raw_bytes), "rb")
+    except (wave.Error, EOFError, struct.error):
+        raise ValueError("invalid WAV audio")
+    with wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            raise ValueError("mono 16-bit PCM WAV required")
+        rate = wf.getframerate()
+        if not (8000 <= rate <= 48000) or wf.getnframes() <= 0:
+            raise ValueError("invalid WAV sample rate or length")
+        model = _vosk_model()
+        import vosk
+        with _voice_sem:
+            rec = vosk.KaldiRecognizer(model, rate)
+            while True:
+                chunk = wf.readframes(4096)
+                if not chunk:
+                    break
+                rec.AcceptWaveform(chunk)
+            res = json.loads(rec.FinalResult() or "{}")
+    return str(res.get("text") or "").strip()
+
+
 def _token(exp):
     return hmac.new(PASSWORD.encode(), str(exp).encode(), hashlib.sha256).hexdigest()
 
@@ -522,11 +592,11 @@ def _init_db():
     if conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0] == 0:
         conn.executemany(
             "INSERT OR IGNORE INTO presets (name, qty, unit, location, expiry_days) VALUES (?,?,?,?,?)",
-            [("Eggs", 12, "Pcs", "Fridge", 21), ("Milk", 1, "gal", "Fridge", 10),
-             ("Bread", 1, "loaf", "Pantry", 5), ("Tofu", 1, "pack", "Fridge", 7),
+            [("Eggs", 12, "Pcs", "Door", 21), ("Milk", 1, "gallon", "Door", 10),
+             ("Spinach", 1, "bag", "Crisper", 5), ("Tofu", 1, "pack", "Fridge", 7),
              ("Chicken Breast", 1, "lb", "Fridge", 3), ("Ground Beef", 1, "lb", "Fridge", 3),
              ("Cheese", 1, "pack", "Fridge", 30), ("Yogurt", 1, "tub", "Fridge", 14),
-             ("Frozen Dumplings", 1, "bag", "Freezer", 90), ("Rice", 1, "bag", "Pantry", 180)])
+             ("Frozen Dumplings", 1, "bag", "Freezer", 90), ("Carrots", 1, "bag", "Crisper", 14)])
         conn.commit()
     conn.execute("CREATE INDEX IF NOT EXISTS idx_items_name "
                  "ON items(name COLLATE NOCASE)")
@@ -557,8 +627,9 @@ def _parse_preset(d):
         days = max(0, min(days, 3650))
     except (TypeError, ValueError):
         days = 0
-    return (name[:100], qty, str(d.get("unit") or "").strip()[:20],
-            str(d.get("location") or "Fridge").strip()[:20] or "Fridge", days)
+    raw_loc = str(d.get("location") or "Fridge").strip()[:20]
+    loc = raw_loc if raw_loc in LOCATIONS else "Fridge"
+    return (name[:100], qty, str(d.get("unit") or "").strip()[:20], loc, days)
 
 
 PAGE = """<!doctype html>
@@ -652,10 +723,10 @@ PAGE = """<!doctype html>
     background:none;border:none;font-size:17px;font-weight:600;padding:4px 2px;cursor:pointer;color:inherit}
   .chevron{display:inline-block;transition:transform .2s;font-size:15px;color:var(--muted)}
   .expand-head[aria-expanded="true"] .chevron{transform:rotate(90deg)}
-  .item.cooked{background:rgba(249,115,22,.14);border-left:5px solid #f97316;
-    border-radius:8px;padding-left:6px}
-  .item.household{background:rgba(100,116,139,.14);border-left:5px solid #64748b;
-    border-radius:8px;padding-left:6px}
+  .item.cooked{background:rgba(249,115,22,.11);border:1px solid rgba(234,88,12,.38);
+    border-radius:10px;padding:10px 8px;margin:4px 0}
+  .item.household{background:rgba(100,116,139,.11);border:1px solid rgba(100,116,139,.32);
+    border-radius:10px;padding:10px 8px;margin:4px 0}
   .household-badge{background:#64748b;color:#fff;font-size:11px;border-radius:8px;
     padding:1px 7px;margin-left:6px;vertical-align:2px}
   .cooked-badge{background:#f97316;color:#fff;font-size:11px;border-radius:8px;
@@ -813,10 +884,10 @@ PAGE = """<!doctype html>
   .row>*{min-width:0}
   .hdr-actions{display:flex;align-items:center;gap:6px}
   #refresh-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
-    width:38px;height:38px;border-radius:12px;cursor:pointer;display:flex;
+    width:42px;height:42px;border-radius:12px;cursor:pointer;display:flex;
     align-items:center;justify-content:center;padding:0}
   .hdr-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
-    width:38px;height:38px;border-radius:12px;cursor:pointer;display:flex;
+    width:42px;height:42px;border-radius:12px;cursor:pointer;display:flex;
     align-items:center;justify-content:center;padding:0;font-size:17px;line-height:1}
   #sound-btn.muted{opacity:.55}
   #doors-open{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);z-index:2;
@@ -878,23 +949,168 @@ PAGE = """<!doctype html>
   #info-tip .it-close{width:26px;height:26px;flex:0 0 26px;padding:0;border-radius:999px;
     background:rgba(255,255,255,.14);color:#fff;border:0;font-size:13px;line-height:1;
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  ::selection{background:color-mix(in srgb,var(--accent) 24%,transparent)}
+  input,textarea{caret-color:var(--accent)}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  header h1{letter-spacing:-0.02em}
   .voice-bar{display:flex;align-items:center;gap:6px;margin-bottom:10px}
-  .voice-bar input{flex:1;min-width:0;font-size:15px;padding:9px 10px;height:40px}
-  .voice-btn{width:40px;height:40px;flex:0 0 40px;padding:0;border-radius:10px;
+  .voice-bar input{flex:1;min-width:0;font-size:15px;padding:9px 10px;height:44px}
+  .voice-btn{width:44px;height:44px;flex:0 0 44px;padding:0;border-radius:11px;
     background:var(--soft);color:var(--accent-hi);border:1px solid color-mix(in srgb,var(--accent-hi) 35%,transparent);
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
   .voice-btn.listening{background:#dc2626;color:#fff;border-color:#dc2626}
-  .voice-fill{flex:0 0 auto;font-size:14px;padding:0 12px;height:40px;white-space:nowrap}
+  .voice-fill{flex:0 0 auto;font-size:14px;padding:0 14px;height:44px;white-space:nowrap}
   #voice-status{font-size:12px;color:var(--muted);margin:-4px 0 8px 2px;display:none}
-  .search-row{display:flex;align-items:center;gap:8px;margin-bottom:12px}
-  .search-row #search{flex:1;margin-bottom:0}
+  .search-row{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .search-wrap{position:relative;flex:1;min-width:0;display:flex;align-items:center}
+  .search-wrap #search{width:100%;height:44px;padding-right:38px;margin-bottom:0}
+  .search-clear{position:absolute;right:6px;width:30px;height:30px;padding:0;border-radius:999px;
+    background:var(--ghost-bg);color:var(--muted);border:0;font-size:13px;line-height:1;
+    display:none;align-items:center;justify-content:center;cursor:pointer}
+  .search-clear.on{display:inline-flex}
   .draft-flash{background:color-mix(in srgb,var(--accent) 16%,var(--input))!important;
     border-color:var(--accent)!important;transition:background .3s ease,border-color .3s ease}
-  @media (prefers-reduced-motion:reduce){.draft-flash{transition:none}}
+  #door-hud{position:absolute;left:50%;top:calc(14px + env(safe-area-inset-top));transform:translateX(-50%);z-index:2;
+    min-width:182px;padding:9px 16px;border-radius:14px;text-align:center;
+    background:linear-gradient(180deg,rgba(15,23,42,.92),rgba(30,41,59,.88));
+    border:1px solid rgba(186,230,253,.42);color:#e0f2fe;
+    transition:opacity .2s ease,transform .14s ease;cursor:pointer;pointer-events:auto}
+  #door-hud:active{transform:translateX(-50%) scale(.97)}
+  #door-hud .dh-temp{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:17px;
+    font-weight:700;letter-spacing:.6px;color:#bae6fd;font-variant-numeric:tabular-nums;
+    display:inline-flex;align-items:center;gap:6px}
+  #door-hud .dh-dot{width:6px;height:6px;border-radius:50%;background:#38bdf8;display:inline-block}
+  #door-hud .dh-meta{font-size:12px;color:#cbd5e1;margin-top:3px;font-weight:600;font-variant-numeric:tabular-nums}
+  #door-hud .dh-alert{display:inline-block;margin-top:5px;padding:2px 9px;border-radius:999px;
+    font-size:11px;font-weight:700;background:rgba(249,115,22,.28);color:#fed7aa;
+    border:1px solid rgba(251,146,60,.5)}
+  #door-hud .dh-alert.exp{background:rgba(220,38,38,.34);color:#fecaca;border-color:rgba(248,113,113,.55)}
+  #doors.open #door-hud,#doors.open #door-note{opacity:0;pointer-events:none}
+  #door-note{position:absolute;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) rotate(-1.5deg);z-index:2;
+    max-width:74vw;min-width:154px;padding:10px 14px;border-radius:4px 4px 12px 4px;
+    background:linear-gradient(180deg,#fef08a,#fde047);color:#422006;
+    border:1px solid #eab308;border-top:4px solid #ca8a04;font-size:13px;font-weight:600;
+    line-height:1.35;text-align:left;cursor:pointer;transition:opacity .2s ease,transform .15s ease}
+  #door-note:active{transform:translateX(-50%) rotate(0deg) scale(.97)}
+  #door-note .dn-lbl{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.6px;
+    color:#854d0e;margin-bottom:2px}
+  .view-seg{display:flex;gap:4px;padding:3px;border-radius:12px;margin:0 0 8px;
+    background:var(--card);border:1px solid var(--border)}
+  .view-seg button{flex:1;padding:8px 10px;font-size:13px;font-weight:700;border-radius:9px;
+    background:transparent;color:var(--muted);border:0;display:inline-flex;align-items:center;
+    justify-content:center;gap:6px;min-height:38px}
+  .view-seg button.on{background:var(--accent);color:#fff}
+  .cook-card{padding:10px 14px;margin-bottom:10px}
+  .fridge-cab{position:relative;border-radius:18px;overflow:hidden;margin-bottom:12px;
+    border:2px solid rgba(148,163,184,.55);
+    background:linear-gradient(180deg,rgba(240,249,255,.97),rgba(248,250,252,.95) 52%,rgba(226,232,240,.93))}
+  :root[data-theme="dark"] .fridge-cab{border-color:rgba(148,163,184,.32);
+    background:linear-gradient(180deg,rgba(20,33,54,.96),rgba(15,23,42,.96) 55%,rgba(11,17,32,.97))}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .fridge-cab{
+    border-color:rgba(148,163,184,.32);
+    background:linear-gradient(180deg,rgba(20,33,54,.96),rgba(15,23,42,.96) 55%,rgba(11,17,32,.97))}}
+  .fridge-led{height:8px;width:100%;
+    background:radial-gradient(ellipse 68% 100% at 50% 0%,rgba(255,255,255,.98),rgba(186,230,253,.45) 58%,transparent 100%);
+    border-bottom:1px solid rgba(186,230,253,.45)}
+  :root[data-theme="dark"] .fridge-led{
+    background:radial-gradient(ellipse 68% 100% at 50% 0%,rgba(224,242,254,.75),rgba(56,189,248,.22) 60%,transparent 100%);
+    border-bottom-color:rgba(56,189,248,.22)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .fridge-led{
+    background:radial-gradient(ellipse 68% 100% at 50% 0%,rgba(224,242,254,.75),rgba(56,189,248,.22) 60%,transparent 100%);
+    border-bottom-color:rgba(56,189,248,.22)}}
+  .fzone{padding:10px 10px 12px;border-bottom:1px solid rgba(148,163,184,.32)}
+  .fzone:last-child{border-bottom:0}
+  .fzone-freezer{background:linear-gradient(180deg,rgba(186,230,253,.34),rgba(224,242,254,.16))}
+  .fzone-crisper{background:linear-gradient(180deg,rgba(220,252,231,.34),rgba(209,250,229,.16))}
+  .fzone-door{background:linear-gradient(180deg,rgba(226,232,240,.34),rgba(241,245,249,.18))}
+  .fzone-legacy{background:linear-gradient(180deg,rgba(254,243,199,.32),rgba(254,249,195,.14))}
+  .fzone-freezer .fzone-tag{color:#0369a1}
+  .fzone-crisper .fzone-tag{color:#15803d}
+  .fzone-door .fzone-tag{color:#475569}
+  .fzone-legacy .fzone-tag{color:#b45309}
+  :root[data-theme="dark"] .fzone-freezer{background:linear-gradient(180deg,rgba(56,189,248,.16),rgba(14,165,233,.06))}
+  :root[data-theme="dark"] .fzone-crisper{background:linear-gradient(180deg,rgba(34,197,94,.13),rgba(16,185,129,.05))}
+  :root[data-theme="dark"] .fzone-door{background:linear-gradient(180deg,rgba(148,163,184,.14),rgba(51,65,85,.08))}
+  :root[data-theme="dark"] .fzone-legacy{background:linear-gradient(180deg,rgba(245,158,11,.14),rgba(180,83,9,.06))}
+  :root[data-theme="dark"] .fzone-freezer .fzone-tag{color:#bae6fd}
+  :root[data-theme="dark"] .fzone-crisper .fzone-tag{color:#86efac}
+  :root[data-theme="dark"] .fzone-door .fzone-tag{color:#cbd5e1}
+  :root[data-theme="dark"] .fzone-legacy .fzone-tag{color:#fcd34d}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) .fzone-freezer{background:linear-gradient(180deg,rgba(56,189,248,.16),rgba(14,165,233,.06))}
+    :root:not([data-theme="light"]) .fzone-crisper{background:linear-gradient(180deg,rgba(34,197,94,.13),rgba(16,185,129,.05))}
+    :root:not([data-theme="light"]) .fzone-door{background:linear-gradient(180deg,rgba(148,163,184,.14),rgba(51,65,85,.08))}
+    :root:not([data-theme="light"]) .fzone-legacy{background:linear-gradient(180deg,rgba(245,158,11,.14),rgba(180,83,9,.06))}
+    :root:not([data-theme="light"]) .fzone-freezer .fzone-tag{color:#bae6fd}
+    :root:not([data-theme="light"]) .fzone-crisper .fzone-tag{color:#86efac}
+    :root:not([data-theme="light"]) .fzone-door .fzone-tag{color:#cbd5e1}
+    :root:not([data-theme="light"]) .fzone-legacy .fzone-tag{color:#fcd34d}
+  }
+  .fzone-bar{display:flex;align-items:center;gap:6px}
+  .fzone-head{flex:1;display:flex;align-items:center;justify-content:space-between;
+    background:transparent;border:0;padding:4px 4px 6px;font-size:14px;font-weight:800;
+    letter-spacing:-0.015em;color:var(--text);cursor:pointer;text-align:left}
+  .fzone-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;
+    padding:0 6px;border-radius:999px;font-size:11px;font-weight:700;margin-left:6px;
+    background:var(--ghost-bg);color:var(--text);font-variant-numeric:tabular-nums}
+  .fzone-tag{font-size:11px;font-weight:600;color:var(--muted);margin-left:6px}
+  .fzone-add{width:30px;height:30px;flex:0 0 30px;padding:0;border-radius:9px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
+    font-size:16px;font-weight:700;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+  .drawer-grip{width:54px;height:5px;border-radius:999px;margin:0 auto 6px;
+    background:rgba(100,116,139,.35)}
+  .shelf-block{margin-top:6px}
+  .shelf-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;padding:0 2px}
+  .shelf-ledge{height:7px;margin-top:4px;border-radius:4px;
+    border-top:1px solid rgba(255,255,255,.88);border-bottom:1px solid rgba(100,116,139,.25);
+    background:linear-gradient(180deg,rgba(255,255,255,.82),rgba(186,230,253,.42) 55%,rgba(148,163,184,.22))}
+  :root[data-theme="dark"] .shelf-ledge{border-top-color:rgba(224,242,254,.32);border-bottom-color:rgba(15,23,42,.55);
+    background:linear-gradient(180deg,rgba(224,242,254,.24),rgba(56,189,248,.14) 55%,rgba(15,23,42,.3))}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .shelf-ledge{
+    border-top-color:rgba(224,242,254,.32);border-bottom-color:rgba(15,23,42,.55);
+    background:linear-gradient(180deg,rgba(224,242,254,.24),rgba(56,189,248,.14) 55%,rgba(15,23,42,.3))}}
+  .door-rail{height:6px;margin-top:4px;border-radius:999px;
+    border:1px solid rgba(148,163,184,.42);
+    background:linear-gradient(90deg,rgba(255,255,255,.55),rgba(203,213,225,.7),rgba(255,255,255,.55))}
+  .shelf-item{position:relative;display:flex;flex-direction:column;align-items:center;
+    justify-content:space-between;text-align:center;min-height:112px;
+    gap:4px;padding:8px 5px 7px;border-radius:12px;background:var(--card);
+    border:1px solid var(--border);cursor:pointer;min-width:0;
+    transition:transform .14s ease,opacity .18s ease,border-color .15s ease}
+  .shelf-item:active{transform:scale(.96)}
+  .shelf-item.sel{border:2px solid var(--accent);background:var(--input)}
+  .shelf-item.item-leave{opacity:0;transform:scale(.88);pointer-events:none}
+  .shelf-item.cooked{background:rgba(249,115,22,.10);border:1px solid rgba(234,88,12,.42)}
+  .shelf-item.expired-item{border:2px solid #dc2626;background:rgba(220,38,38,.12)}
+  .shelf-item .si-cooked{position:absolute;top:4px;right:4px;font-size:11px;line-height:1}
+  .shelf-item .si-name{font-size:12px;font-weight:700;line-height:1.22;color:var(--text);
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+    overflow-wrap:anywhere;width:100%}
+  .shelf-item .si-qty{font-size:11px;font-weight:700;color:var(--muted);white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;max-width:100%;font-variant-numeric:tabular-nums}
+  .shelf-item .si-exp{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;
+    background:#e0f2fe;color:#075985;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .shelf-item .si-exp.soon{background:#ffedd5;color:#c2410c}
+  .shelf-item .si-exp.expired{background:#dc2626;color:#fff}
+  .shelf-tray{margin:8px 2px 4px;padding:12px;border-radius:12px;background:var(--input);
+    border:1px solid var(--accent);display:flex;flex-direction:column;gap:8px;
+    transition:opacity .15s ease,transform .15s ease}
+  .shelf-tray .st-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .shelf-tray .st-title{flex:1;min-width:120px}
+  .shelf-tray .st-acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .shelf-tray .st-acts button{font-size:13px;padding:7px 11px;min-height:36px}
+  .move-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%}
+  .move-row span{font-size:12px;font-weight:600;color:var(--muted)}
+  .move-btn{font-size:12px!important;padding:6px 10px!important;border-radius:999px!important;min-height:32px}
+  .empty-reset{margin-top:10px;font-size:14px;padding:8px 14px;border-radius:999px}
+  @media (prefers-reduced-motion:reduce){
+    .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray{transition:none}
+    #door-hud:active,#door-note:active,.shelf-item:active{transform:none}
+  }
 </style></head><body>
 <div id="bg"></div><div id="dimmer"></div><div id="fridge-light" aria-hidden="true"></div>
 <div id="vapor" aria-hidden="true"><span class="wisp w1"></span><span class="wisp w2"></span><span class="wisp w3"></span></div>
-<div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
+<div id="doors"><div class="glow"></div><button type="button" id="door-hud" onclick="toggleTempUnit(event)" aria-label="Fridge temperature and status, tap to switch Fahrenheit or Celsius" aria-live="polite"><div class="dh-temp"><span class="dh-dot" aria-hidden="true"></span><span id="door-hud-temp">38°F · 0°F</span></div><div class="dh-meta" id="door-hud-meta">My Fridge</div><div id="door-hud-alert"></div></button><button id="doors-open" onclick="openDoors()">🧊 Open</button><button type="button" id="door-note" onclick="editDoorNote(event)" aria-label="Edit fridge door sticky note"><span class="dn-lbl">📝 Door Note</span><span id="door-note-text">Tap to leave a note…</span></button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
 <header style="display:flex;justify-content:space-between;align-items:center;gap:8px">
 <h1 style="white-space:nowrap;font-size:20px">🧊 My Fridge</h1>
 <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px">
@@ -917,9 +1133,9 @@ PAGE = """<!doctype html>
 <main>
   <div class="tabs">
     <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg></span><span class="t-label">Inventory (<span id="itemcount">0</span>)</span></button>
-    <button id="tab-add" onclick="show('add')"><span class="t-ico">＋</span>Add</button>
-    <button id="tab-shop" onclick="show('shop')"><span class="t-ico">🛒</span><span class="t-label">Shop (<span id="shopcount">0</span>)</span></button>
-    <button id="tab-set" onclick="show('set')"><span class="t-ico">⚙️</span>Settings</button>
+    <button id="tab-add" onclick="show('add')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg></span><span class="t-label">Add</span></button>
+    <button id="tab-shop" onclick="show('shop')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.4 11.2a2 2 0 0 0 2 1.6h8.2a2 2 0 0 0 2-1.5L21 7H6"/></svg></span><span class="t-label">Shop (<span id="shopcount">0</span>)</span></button>
+    <button id="tab-set" onclick="show('set')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="t-label">Settings</span></button>
   </div>
   <div id="view-inv">
   <div class="urgent-strip" id="urgent-strip"></div>
@@ -976,11 +1192,10 @@ PAGE = """<!doctype html>
       </select>
     </div>
     <div class="row" style="margin-top:8px">
-      <select id="location" style="flex:1"><option>Fridge</option><option>Freezer</option><option>Door</option><option>Pantry</option><option>Counter</option><option>Cabinet</option><option>Bathroom</option><option>Household</option></select>
+      <select id="location" style="flex:1"><option>Fridge</option><option>Freezer</option><option>Crisper</option><option>Door</option></select>
       <select id="kind" aria-label="Raw or cooked" style="flex:1.2">
         <option value="raw">🥬 Raw</option>
         <option value="cooked">🍲 Cooked leftover</option>
-        <option value="household">🧴 Household / non-food</option>
       </select>
     </div>
     <div class="row" style="margin-top:8px;align-items:flex-end">
@@ -1052,19 +1267,19 @@ PAGE = """<!doctype html>
   </div>
   <div id="sub-items">
   <div class="search-row">
-    <input id="search" placeholder="Search items…" oninput="debouncedRender()">
-    <button type="button" id="quick-voice-btn" class="voice-btn" onclick="openVoiceAdd()" aria-label="Voice quick-add" title="Voice quick-add">
+    <div class="search-wrap">
+      <input id="search" placeholder="Search items…" oninput="syncSearchClear();debouncedRender()">
+      <button type="button" id="search-clear" class="search-clear" onclick="clearSearch()" aria-label="Clear search" title="Clear search">✕</button>
+    </div>
+    <button type="button" id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" aria-label="Voice search" title="Voice search">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
     </button>
   </div>
   <div class="row" style="margin:8px 0">
-    <select id="filter-loc" onchange="render()" aria-label="Filter by location">
-      <option value="">All locations</option><option>Fridge</option>
-      <option>Freezer</option><option>Door</option><option>Pantry</option>
-      <option>Counter</option><option>Cabinet</option><option>Bathroom</option>
-      <option>Household</option>
+    <select id="filter-loc" onchange="render()" aria-label="Filter by compartment">
+      <option value="">All zones</option><option>Freezer</option>
+      <option>Fridge</option><option>Crisper</option><option>Door</option>
       <option value="cooked">🍲 Leftovers only</option>
-      <option value="household">🧴 Household only</option>
     </select>
     <select id="sort-by" onchange="render()" aria-label="Sort items">
       <option value="expiry">Sort: expiry</option>
@@ -1072,7 +1287,11 @@ PAGE = """<!doctype html>
       <option value="recent">Sort: recently added</option>
     </select>
   </div>
-  <div class="card">
+  <div class="view-seg" role="tablist" aria-label="Inventory view">
+    <button type="button" id="view-btn-fridge" class="on" role="tab" aria-selected="true" onclick="setInvView('fridge')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg>Fridge View</button>
+    <button type="button" id="view-btn-list" role="tab" aria-selected="false" onclick="setInvView('list')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>List View</button>
+  </div>
+  <div class="card cook-card">
     <div class="expand-row">
       <button class="expand-head" id="cook-head" aria-expanded="false"
         aria-controls="cook-box" onclick="toggleCook()">
@@ -1403,6 +1622,7 @@ async function loadSettings(){
   if(st.last_backup)document.getElementById('last-backup').textContent=st.last_backup;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
   renderMagnets(st.magnets);
+  renderDoorNote(st.door_note);
 }
 async function uploadBg(input){
   const file=input.files[0]; if(!file) return;
@@ -1457,12 +1677,13 @@ function setUnit(u){
   }
   sel.value=v;
 }
+const FRIDGE_LOCS=['Freezer','Fridge','Crisper','Door'];
 function fillPreset(id){
   const p=presets.find(x=>x.id===id); if(!p) return;
   document.getElementById('name').value=p.name;
   document.getElementById('qty').value=p.qty;
   setUnit(p.unit);
-  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(p.location)?p.location:'Fridge';
+  document.getElementById('location').value=FRIDGE_LOCS.includes(p.location)?p.location:'Fridge';
   setExpiry(p.expiry_days||0);
   document.getElementById('name').focus();
 }
@@ -1581,9 +1802,9 @@ function renderUrgent(){
 }
 
 const MAGNET_POS=[
-  ['left',16,10,-4], ['right',16,10,3],
-  ['left',12,30,2],  ['right',12,30,-3],
-  ['left',18,64,3],  ['right',18,64,-2]
+  ['left',16,16,-4], ['right',16,16,3],
+  ['left',12,37,2],  ['right',12,37,-3],
+  ['left',18,62,3],  ['right',18,62,-2]
 ];
 let audioCtx=null;
 function soundEnabled(){
@@ -1666,6 +1887,21 @@ function playDoorSound(kind){
       g.gain.exponentialRampToValueAtTime(0.001,t+0.032);
       src.connect(flt); flt.connect(g); g.connect(ctx.destination);
       src.start(t); src.stop(t+0.035);
+    }else if(kind==='drawer'){
+      const len=Math.floor(ctx.sampleRate*0.085);
+      const buf=ctx.createBuffer(1,len,ctx.sampleRate);
+      const data=buf.getChannelData(0);
+      for(let i=0;i<len;i++){
+        const env=Math.sin(Math.PI*(i/len));
+        data[i]=(Math.random()*2-1)*env*0.35;
+      }
+      const src=ctx.createBufferSource(); src.buffer=buf;
+      const flt=ctx.createBiquadFilter(); flt.type='bandpass'; flt.frequency.value=540; flt.Q.value=1.4;
+      const g=ctx.createGain();
+      g.gain.setValueAtTime(0.08,now);
+      g.gain.exponentialRampToValueAtTime(0.001,now+0.09);
+      src.connect(flt); flt.connect(g); g.connect(ctx.destination);
+      src.start(now); src.stop(now+0.095);
     }else if(kind==='tap'){
       const osc=ctx.createOscillator(); osc.type='triangle';
       osc.frequency.setValueAtTime(520,now);
@@ -1855,6 +2091,7 @@ function applySettings(st){
   if(st.server_time)document.getElementById('server-time').textContent=st.server_time;
   if(st.has_background) document.getElementById('bg').style.backgroundImage=`url(/background?v=${st.bg_version||0})`;
   renderMagnets(st.magnets);
+  renderDoorNote(st.door_note);
 }
 function daysLeft(d){ if(!d) return null;
   return Math.round((new Date(d+'T00:00')-new Date(new Date().toDateString()))/864e5); }
@@ -1957,17 +2194,117 @@ async function pickPhoto(input){
   document.getElementById('photo-state').textContent='photo ready ✓';
   input.value='';
 }
+let doorNoteVal='';
+function renderDoorNote(note){
+  if(note!==undefined) doorNoteVal=String(note||'').trim();
+  const el=document.getElementById('door-note-text');
+  if(el) el.textContent=doorNoteVal||'Tap to leave a note…';
+}
+function editDoorNote(e){
+  if(e) e.stopPropagation();
+  const next=prompt('Fridge door sticky note (visible to everyone):',doorNoteVal);
+  if(next===null) return;
+  const clean=next.replace(/\\s+/g,' ').trim().slice(0,120);
+  renderDoorNote(clean);
+  saveSetting('door_note',clean);
+  playDoorSound('tap');
+  haptic(8);
+}
+let tempUnit='F';
+try{ if(localStorage.getItem('fridge-temp-unit')==='C') tempUnit='C'; }catch(e){}
+function toggleTempUnit(e){
+  if(e) e.stopPropagation();
+  tempUnit=(tempUnit==='C'?'F':'C');
+  try{ localStorage.setItem('fridge-temp-unit',tempUnit); }catch(ex){}
+  render();
+  playDoorSound('tap');
+  haptic(6);
+}
+function quickAddZone(loc){
+  show('add');
+  const sel=document.getElementById('location');
+  if(sel && FRIDGE_LOCS.includes(loc)) sel.value=loc;
+  const n=document.getElementById('name');
+  if(n) n.focus();
+}
+function resetFilters(){
+  const s=document.getElementById('search'); if(s) s.value='';
+  const f=document.getElementById('filter-loc'); if(f) f.value='';
+  urgentFilter='';
+  syncSearchClear();
+  render();
+}
+function updateDoorHud(){
+  const tmp=document.getElementById('door-hud-temp');
+  if(tmp) tmp.textContent=(tempUnit==='C'?'3°C · -18°C':'38°F · 0°F');
+  const meta=document.getElementById('door-hud-meta');
+  const al=document.getElementById('door-hud-alert');
+  if(!meta||!al) return;
+  meta.textContent=items.length+' item'+(items.length===1?'':'s')+' inside';
+  const exp=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;}).length;
+  const soon=items.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;}).length;
+  if(exp) al.innerHTML=`<span class="dh-alert exp">☠️ ${exp} expired</span>`;
+  else if(soon) al.innerHTML=`<span class="dh-alert">⏰ ${soon} expiring soon</span>`;
+  else al.innerHTML='';
+}
 function toggleCat(loc){
   const c=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
   c[loc]=!c[loc];
   localStorage.setItem('collapsedCats',JSON.stringify(c));
+  playDoorSound('drawer');
+  haptic(6);
   render();
+}
+let invView='fridge', selectedShelfId=null;
+try{ if(localStorage.getItem('fridge-view')==='list') invView='list'; }catch(e){}
+function setInvView(v){
+  invView=(v==='list'?'list':'fridge');
+  selectedShelfId=null;
+  try{ localStorage.setItem('fridge-view',invView); }catch(e){}
+  syncInvViewBtns();
+  playDoorSound('tap');
+  render();
+}
+function syncInvViewBtns(){
+  const bf=document.getElementById('view-btn-fridge');
+  const bl=document.getElementById('view-btn-list');
+  if(bf){ bf.classList.toggle('on',invView==='fridge'); bf.setAttribute('aria-selected',String(invView==='fridge')); }
+  if(bl){ bl.classList.toggle('on',invView==='list'); bl.setAttribute('aria-selected',String(invView==='list')); }
+}
+syncInvViewBtns();
+function selectShelfItem(id){
+  selectedShelfId=(selectedShelfId===id?null:id);
+  playDoorSound('tap');
+  haptic(6);
+  render();
+}
+async function moveZone(id,loc){
+  const r=await fetch('/api/items/'+id,{method:'PATCH',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({location:loc})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    playDoorSound('drawer');
+    haptic(10);
+    selectedShelfId=null;
+    await load();
+    showToast('Moved to '+loc);
+  }
+}
+function shortExpiryPill(d){
+  const n=daysLeft(d); if(n===null) return '';
+  if(n<0) return '<span class="si-exp expired">☠️ '+(-n)+'d</span>';
+  if(n===0) return '<span class="si-exp expired">⚠️ Today</span>';
+  if(n<=3) return '<span class="si-exp soon">⏰ '+n+'d</span>';
+  return '<span class="si-exp">'+n+'d</span>';
 }
 let _renderTimer=null;
 function debouncedRender(){clearTimeout(_renderTimer);_renderTimer=setTimeout(render,100);}
 function render(){
   document.getElementById('itemcount').textContent=items.length;
   document.getElementById('shopcount').textContent=shopping.length;
+  updateDoorHud();
+  syncInvViewBtns();
   const q=document.getElementById('search').value.toLowerCase();
   const fl=document.getElementById('filter-loc').value;
   const sb=document.getElementById('sort-by').value;
@@ -1975,29 +2312,44 @@ function render(){
   let shown=items.filter(i=>i.name.toLowerCase().includes(q));
   if(urgentFilter==='exp') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;});
   if(urgentFilter==='soon') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;});
-  if(fl==='cooked'||fl==='household') shown=shown.filter(i=>i.kind===fl);
+  if(fl==='cooked') shown=shown.filter(i=>i.kind==='cooked');
   else if(fl) shown=shown.filter(i=>i.location===fl);
   if(sb==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
   else if(sb==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
   else shown=[...shown].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999'));
   const el=document.getElementById('list');
-  if(!shown.length){ el.innerHTML='<div class="empty">Nothing here yet. Tap ＋ Add to add your first item.</div>'; return; }
-  const locOrder=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'];
-  const locIcon={Fridge:'🧊',Freezer:'❄️',Door:'🚪',Pantry:'🥫',Counter:'🍎',Cabinet:'🗄️',Bathroom:'🪥',Household:'🧴'};
-  const groups=locOrder.filter(loc=>shown.some(i=>i.location===loc));
-  const rest=shown.filter(i=>!locOrder.includes(i.location));
-  if(rest.length) groups.push('Other');
-  const rowHtml=i=>`
-    <div data-item-id="${i.id}" class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="this.classList.toggle('open')">
-      ${itemIcon(i)}
-      <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
-      <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
-      <div class="qtyctl">
-        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},-1)">−</button>
-        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},1)">+</button>
+  const locIcon={Freezer:'❄️',Fridge:'🧊',Crisper:'🥬',Door:'🚪'};
+  const zoneTag={Freezer:(tempUnit==='C'?'-18°C · Frozen':'0°F · Frozen'),Fridge:(tempUnit==='C'?'3°C · Shelves':'38°F · Shelves'),Crisper:'Produce Drawer',Door:'Door Bins'};
+  const moveButtons=i=>'<div class="move-row"><span>Move:</span>'+
+    FRIDGE_LOCS.filter(z=>z!==i.location).map(z=>
+      `<button type="button" class="ghost move-btn" onclick="event.stopPropagation();moveZone(${i.id},'${z}')">${locIcon[z]} ${z}</button>`
+    ).join('')+'</div>';
+  if(!shown.length){
+    el.className='card';
+    const hasFilter=Boolean(q||fl||urgentFilter);
+    el.innerHTML=hasFilter
+      ? '<div class="empty">No items match your current filter.<br><button type="button" class="ghost empty-reset" onclick="resetFilters()">Reset filters</button></div>'
+      : '<div class="empty">Your fridge is empty. Tap Add to stock your first shelf.</div>';
+    return;
+  }
+  const rest=shown.filter(i=>!FRIDGE_LOCS.includes(i.location));
+  const collapsed=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
+  if(invView==='fridge'){
+    el.className='fridge-cab';
+    const zones=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
+    if(rest.length) zones.push('Non-fridge');
+    const trayHtml=i=>`<div class="shelf-tray" onclick="event.stopPropagation()">
+      <div class="st-top">
+        <div class="st-title"><div class="name" style="font-size:16px">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+        <div class="meta">${expiryHtml(i.expiry)||esc(i.location)}</div></div>
+        <div class="qtyctl">
+          <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
+          <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+          <button class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
+        </div>
       </div>
-      <div class="actions">
+      ${moveButtons(i)}
+      <div class="st-acts">
         <button class="ghost" onclick="edit(${i.id})">Edit</button>
         <span class="info-pair"><button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
         <span class="info-pair"><button class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
@@ -2005,13 +2357,69 @@ function render(){
         ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
       </div>
     </div>`;
-  const collapsed=JSON.parse(localStorage.getItem('collapsedCats')||'{}');
+    const tileHtml=i=>`<div data-item-id="${i.id}" class="shelf-item${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+      ${i.kind==='cooked'?'<span class="si-cooked" title="Cooked leftover" aria-label="Cooked leftover">🍲</span>':''}
+      ${itemIcon(i)}
+      <div class="si-name">${esc(i.name)}</div>
+      <div class="si-qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+      ${shortExpiryPill(i.expiry)}
+    </div>`;
+    el.innerHTML='<div class="fridge-led" aria-hidden="true"></div>'+zones.map(loc=>{
+      const isLegacy=(loc==='Non-fridge');
+      const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
+      const open=!collapsed[loc];
+      const zCls=loc==='Freezer'?' fzone-freezer':loc==='Crisper'?' fzone-crisper':loc==='Door'?' fzone-door':isLegacy?' fzone-legacy':'';
+      let shelvesHtml='';
+      if(open){
+        for(let idx=0;idx<rows.length;idx+=3){
+          const chunk=rows.slice(idx,idx+3);
+          const selItem=chunk.find(x=>x.id===selectedShelfId);
+          shelvesHtml+=`<div class="shelf-block"><div class="shelf-grid">${chunk.map(tileHtml).join('')}</div>`+
+            `<div class="${loc==='Door'?'door-rail':'shelf-ledge'}" aria-hidden="true"></div>`+
+            (selItem?trayHtml(selItem):'')+`</div>`;
+        }
+      }
+      return `<section class="fzone${zCls}">`+
+        (loc==='Crisper'?'<div class="drawer-grip" aria-hidden="true"></div>':'')+
+        `<div class="fzone-bar"><button class="fzone-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}" onclick="toggleCat('${loc}')">`+
+        `<span>${isLegacy?'📦 Non-fridge (cleanup)':(locIcon[loc]+' '+loc)}<span class="fzone-cnt">${rows.length}</span>`+
+        (zoneTag[loc]?`<span class="fzone-tag">${zoneTag[loc]}</span>`:'')+`</span>`+
+        `<span class="chevron">${open?'▼':'▶'}</span></button>`+
+        (isLegacy?'':`<button type="button" class="fzone-add" onclick="event.stopPropagation();quickAddZone('${loc}')" aria-label="Add to ${loc}" title="Add to ${loc}">+</button>`)+
+        `</div>`+shelvesHtml+`</section>`;
+    }).join('');
+    lastAddedId=null;
+    return;
+  }
+  el.className='card';
+  const groups=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
+  if(rest.length) groups.push('Non-fridge');
+  const rowHtml=i=>`
+    <div data-item-id="${i.id}" class="item${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="this.classList.toggle('open')">
+      ${itemIcon(i)}
+      <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+      <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
+      <div class="qtyctl">
+        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},-1)">−</button>
+        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+        <button class="qtybtn ghost" onclick="event.stopPropagation();bump(${i.id},1)">+</button>
+      </div>
+      <div class="actions">
+        ${moveButtons(i)}
+        <button class="ghost" onclick="edit(${i.id})">Edit</button>
+        <span class="info-pair"><button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
+        <span class="info-pair"><button class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
+        <button class="danger" onclick="used(${i.id})">Used up</button>
+        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
+      </div>
+    </div>`;
   el.innerHTML=groups.map(loc=>{
-    const rows=loc==='Other'?rest:shown.filter(i=>i.location===loc);
+    const isLegacy=(loc==='Non-fridge');
+    const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
     const open=!collapsed[loc];
     return `<button class="expand-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}"
       onclick="toggleCat('${loc}')" style="font-size:16px;margin-top:12px">
-      <span>${locIcon[loc]||'📦'} ${loc} (${rows.length})</span>
+      <span>${isLegacy?'📦 Non-fridge (cleanup)':(locIcon[loc]+' '+loc)} (${rows.length})</span>
       <span class="chevron">▶</span></button>`+
       (open?rows.map(rowHtml).join(''):'');
   }).join('');
@@ -2024,10 +2432,10 @@ function edit(id){
   document.getElementById('name').value=i.name;
   document.getElementById('qty').value=i.qty;
   setUnit(i.unit);
-  document.getElementById('location').value=['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(i.location)?i.location:'Fridge';
+  document.getElementById('location').value=FRIDGE_LOCS.includes(i.location)?i.location:'Fridge';
   document.getElementById('expiry').value=i.expiry||'';
   syncExpiryState();
-  document.getElementById('kind').value=i.kind||'raw';
+  document.getElementById('kind').value=(i.kind==='cooked'?'cooked':'raw');
   document.getElementById('addbtn').textContent='Save changes';
   document.getElementById('canceledit').style.display='';
   window.scrollTo({top:0,behavior:'smooth'});
@@ -2118,7 +2526,7 @@ function showToast(msg){
 }
 async function animateLeave(id){
   if(matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const row=document.querySelector(`.item[data-item-id="${id}"]`);
+  const row=document.querySelector(`[data-item-id="${id}"]`);
   if(!row) return;
   row.classList.add('item-leave');
   await new Promise(r=>setTimeout(r,170));
@@ -2266,33 +2674,77 @@ function autoParseName(){
   if(r.unit) setUnit(r.unit);
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
 }
-let _voiceRec=null, _voiceFlashTimer=null;
+let _voiceRec=null, _voiceMedia=null, _voiceStream=null, _voiceBtn=null, _voiceMaxTimer=null, _voiceFlashTimer=null;
+function syncSearchClear(){
+  const s=document.getElementById('search'), c=document.getElementById('search-clear');
+  if(s&&c) c.classList.toggle('on', Boolean(s.value));
+}
+function clearSearch(){
+  const s=document.getElementById('search');
+  if(!s) return;
+  s.value='';
+  syncSearchClear();
+  render();
+  s.focus();
+}
 function setVoiceStatus(msg){
   const el=document.getElementById('voice-status'); if(!el) return;
   el.textContent=msg||'';
   el.style.display=msg?'block':'none';
 }
+function _resetVoiceBtn(btn){
+  if(!btn) return;
+  btn.classList.remove('listening');
+  if(btn.dataset.origLabel){ btn.setAttribute('aria-label',btn.dataset.origLabel); }
+}
 function stopVoiceRec(){
-  const btn=document.getElementById('voice-mic-btn');
-  if(btn) btn.classList.remove('listening');
+  clearTimeout(_voiceMaxTimer); _voiceMaxTimer=null;
+  _resetVoiceBtn(_voiceBtn); _voiceBtn=null;
   if(_voiceRec){
     try{ _voiceRec.onresult=null; _voiceRec.onerror=null; _voiceRec.onend=null; _voiceRec.stop(); }catch(e){}
     _voiceRec=null;
   }
+  if(_voiceMedia){
+    try{ _voiceMedia.ondataavailable=null; _voiceMedia.onstop=null; _voiceMedia.onerror=null; if(_voiceMedia.state!=='inactive') _voiceMedia.stop(); }catch(e){}
+    _voiceMedia=null;
+  }
+  if(_voiceStream){
+    try{ _voiceStream.getTracks().forEach(t=>t.stop()); }catch(e){}
+    _voiceStream=null;
+  }
 }
-function openVoiceAdd(){
-  show('add');
-  setTimeout(startVoiceDraft,60);
+function encodeWav16k(audioBuf){
+  const targetRate=16000;
+  const chs=audioBuf.numberOfChannels||1;
+  const srcLen=audioBuf.length;
+  const mono=new Float32Array(srcLen);
+  for(let c=0;c<chs;c++){
+    const d=audioBuf.getChannelData(c);
+    for(let i=0;i<srcLen;i++) mono[i]+=d[i]/chs;
+  }
+  const ratio=audioBuf.sampleRate/targetRate;
+  const outLen=Math.max(1,Math.round(srcLen/ratio));
+  const buf=new ArrayBuffer(44+outLen*2);
+  const v=new DataView(buf);
+  const ws=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i));};
+  ws(0,'RIFF'); v.setUint32(4,36+outLen*2,true); ws(8,'WAVE');
+  ws(12,'fmt '); v.setUint32(16,16,true); v.setUint16(20,1,true);
+  v.setUint16(22,1,true); v.setUint32(24,targetRate,true);
+  v.setUint32(28,targetRate*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  ws(36,'data'); v.setUint32(40,outLen*2,true);
+  for(let i=0;i<outLen;i++){
+    const pos=i*ratio, idx=Math.floor(pos), frac=pos-idx;
+    const s0=mono[Math.min(idx,srcLen-1)], s1=mono[Math.min(idx+1,srcLen-1)];
+    const val=Math.max(-1,Math.min(1,s0+(s1-s0)*frac));
+    v.setInt16(44+i*2,val<0?val*0x8000:val*0x7fff,true);
+  }
+  return new Blob([buf],{type:'audio/wav'});
 }
-function startVoiceDraft(){
-  const inp=document.getElementById('voice-draft');
-  const btn=document.getElementById('voice-mic-btn');
-  if(!inp) return;
-  if(_voiceRec){ stopVoiceRec(); setVoiceStatus(''); return; }
+function _startBrowserSpeech(opts){
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(!SR || !window.isSecureContext){
-    inp.focus();
-    setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+    if(opts.input) opts.input.focus();
+    opts.onStatus(opts.fallbackTip);
     return;
   }
   try{
@@ -2303,8 +2755,13 @@ function startVoiceDraft(){
     rec.maxAlternatives=1;
     let finalText='';
     _voiceRec=rec;
-    if(btn) btn.classList.add('listening');
-    setVoiceStatus('Listening… speak your item');
+    _voiceBtn=opts.btn;
+    if(opts.btn){
+      opts.btn.dataset.origLabel=opts.btn.getAttribute('aria-label')||'';
+      opts.btn.classList.add('listening');
+      opts.btn.setAttribute('aria-label','Stop recording');
+    }
+    opts.onStatus('Listening… tap mic to stop');
     rec.onresult=e=>{
       let interim='';
       for(let i=e.resultIndex;i<e.results.length;i++){
@@ -2312,25 +2769,164 @@ function startVoiceDraft(){
         if(e.results[i].isFinal) finalText+=tr;
         else interim+=tr;
       }
-      inp.value=(finalText||interim).trim();
+      if(opts.onInterim) opts.onInterim((finalText||interim).trim());
     };
     rec.onerror=()=>{
       stopVoiceRec();
-      inp.focus();
-      setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+      opts.onFail("Couldn't hear that — try again");
     };
     rec.onend=()=>{
       stopVoiceRec();
-      const txt=(finalText||inp.value||'').trim();
-      if(txt){ inp.value=txt; fillFromVoice(); }
-      else setVoiceStatus('');
+      const txt=(finalText||'').trim();
+      if(txt) opts.onResult({text:txt,draft:null});
+      else opts.onFail("Couldn't hear that — try again");
     };
     rec.start();
   }catch(e){
     stopVoiceRec();
-    inp.focus();
-    setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+    if(opts.input) opts.input.focus();
+    opts.onStatus(opts.fallbackTip);
   }
+}
+async function recordVoice(opts){
+  if(_voiceMedia && _voiceBtn===opts.btn){
+    try{ if(_voiceMedia.state!=='inactive') _voiceMedia.stop(); }catch(e){ stopVoiceRec(); }
+    return;
+  }
+  if(_voiceRec && _voiceBtn===opts.btn){ stopVoiceRec(); opts.onStatus(''); return; }
+  stopVoiceRec();
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder==='undefined'){
+    _startBrowserSpeech(opts);
+    return;
+  }
+  let stream=null;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+  }catch(e){
+    _startBrowserSpeech(opts);
+    return;
+  }
+  const chunks=[];
+  let mr=null;
+  try{
+    mr=new MediaRecorder(stream);
+  }catch(e){
+    stream.getTracks().forEach(t=>t.stop());
+    _startBrowserSpeech(opts);
+    return;
+  }
+  _voiceStream=stream;
+  _voiceMedia=mr;
+  _voiceBtn=opts.btn;
+  if(opts.btn){
+    opts.btn.dataset.origLabel=opts.btn.getAttribute('aria-label')||'';
+    opts.btn.classList.add('listening');
+    opts.btn.setAttribute('aria-label','Stop recording');
+  }
+  opts.onStatus('🎙️ Recording… tap mic to stop');
+  mr.ondataavailable=e=>{ if(e.data&&e.data.size) chunks.push(e.data); };
+  mr.onerror=()=>{ stopVoiceRec(); opts.onFail("Couldn't hear that — try again"); };
+  mr.onstop=async ()=>{
+    clearTimeout(_voiceMaxTimer); _voiceMaxTimer=null;
+    const activeStream=_voiceStream;
+    _voiceStream=null; _voiceMedia=null;
+    _resetVoiceBtn(_voiceBtn); _voiceBtn=null;
+    if(activeStream) activeStream.getTracks().forEach(t=>t.stop());
+    if(!chunks.length){ opts.onFail("Couldn't hear that — try again"); return; }
+    opts.onStatus('Transcribing…');
+    try{
+      const blob=new Blob(chunks,{type:mr.mimeType||'audio/webm'});
+      const AC=window.AudioContext||window.webkitAudioContext;
+      const ctx=new AC();
+      let wavBlob=null;
+      try{
+        const decoded=await ctx.decodeAudioData(await blob.arrayBuffer());
+        wavBlob=encodeWav16k(decoded);
+      }finally{
+        if(ctx.close) ctx.close().catch(()=>{});
+      }
+      const q=opts.mode==='draft'
+        ? 'mode=draft&today='+encodeURIComponent(localDateStr(new Date()))
+        : 'mode=search';
+      const r=await fetch('/api/voice?'+q,{method:'POST',
+        headers:{'Content-Type':'audio/wav'},body:wavBlob});
+      if(r.status===401){ location.reload(); return; }
+      const d=await r.json().catch(()=>({}));
+      if(r.status===501 && d.code==='vosk_unavailable'){
+        _startBrowserSpeech(opts);
+        return;
+      }
+      if(!r.ok){ opts.onFail(d.error||"Couldn't hear that — try again"); return; }
+      const txt=String(d.text||'').trim();
+      if(!txt){ opts.onFail("Couldn't hear that — try again"); return; }
+      opts.onResult(d);
+    }catch(e){
+      opts.onFail("Couldn't hear that — try again");
+    }
+  };
+  mr.start();
+  _voiceMaxTimer=setTimeout(()=>{ try{ if(mr.state!=='inactive') mr.stop(); }catch(e){} },12000);
+}
+function startVoiceSearch(){
+  const inp=document.getElementById('search');
+  const btn=document.getElementById('search-voice-btn');
+  recordVoice({
+    btn, input:inp, mode:'search',
+    fallbackTip:"Tap your keyboard's mic key to search by voice",
+    onStatus:msg=>{ if(msg) showToast(msg); },
+    onInterim:txt=>{ if(inp&&txt){ inp.value=txt; syncSearchClear(); debouncedRender(); } },
+    onFail:msg=>showToast(msg),
+    onResult:d=>{
+      const q=String(d.text||'').replace(/^[\\s.,!?;:]+|[\\s.,!?;:]+$/g,'').trim();
+      if(!q){ showToast("Couldn't hear that — try again"); return; }
+      if(inp){ inp.value=q; syncSearchClear(); render(); }
+      showToast('🔍 Searching: '+q);
+      haptic(10);
+    }
+  });
+}
+function applyDraftFields(d){
+  const filled=[];
+  const nameEl=document.getElementById('name');
+  const qtyEl=document.getElementById('qty');
+  const unitEl=document.getElementById('unit');
+  const locEl=document.getElementById('location');
+  const expEl=document.getElementById('expiry');
+  if(d.name){ nameEl.value=d.name; filled.push(nameEl); }
+  if(d.qty!==undefined&&d.qty!==null){ qtyEl.value=d.qty; filled.push(qtyEl); }
+  if(d.unit){ setUnit(d.unit); filled.push(unitEl); }
+  else setUnit('');
+  if(d.location&&FRIDGE_LOCS.includes(d.location)){
+    locEl.value=d.location; filled.push(locEl);
+  }
+  expEl.value=d.expiry||'';
+  syncExpiryState();
+  if(d.expiry) filled.push(expEl);
+  clearTimeout(_voiceFlashTimer);
+  document.querySelectorAll('.draft-flash').forEach(x=>x.classList.remove('draft-flash'));
+  filled.forEach(x=>x.classList.add('draft-flash'));
+  _voiceFlashTimer=setTimeout(()=>filled.forEach(x=>x.classList.remove('draft-flash')),1000);
+  setVoiceStatus('Draft filled — review & tap Add ✓');
+  haptic(10);
+}
+function startVoiceDraft(){
+  const inp=document.getElementById('voice-draft');
+  const btn=document.getElementById('voice-mic-btn');
+  if(!inp) return;
+  recordVoice({
+    btn, input:inp, mode:'draft',
+    fallbackTip:"Tap your keyboard's mic key to dictate, then tap Fill",
+    onStatus:msg=>setVoiceStatus(msg),
+    onInterim:txt=>{ inp.value=txt; },
+    onFail:msg=>setVoiceStatus(msg),
+    onResult:d=>{
+      const txt=String(d.text||'').trim();
+      if(!txt){ setVoiceStatus("Couldn't hear that — try again"); return; }
+      inp.value=txt;
+      if(d.draft) applyDraftFields(d.draft);
+      else fillFromVoice();
+    }
+  });
 }
 async function fillFromVoice(){
   const inp=document.getElementById('voice-draft');
@@ -2347,28 +2943,7 @@ async function fillFromVoice(){
     if(r.status===401){ location.reload(); return; }
     const d=await r.json().catch(()=>({}));
     if(!r.ok){ setVoiceStatus(d.error||'Could not parse draft'); return; }
-    const filled=[];
-    const nameEl=document.getElementById('name');
-    const qtyEl=document.getElementById('qty');
-    const unitEl=document.getElementById('unit');
-    const locEl=document.getElementById('location');
-    const expEl=document.getElementById('expiry');
-    if(d.name){ nameEl.value=d.name; filled.push(nameEl); }
-    if(d.qty!==undefined&&d.qty!==null){ qtyEl.value=d.qty; filled.push(qtyEl); }
-    if(d.unit){ setUnit(d.unit); filled.push(unitEl); }
-    else setUnit('');
-    if(d.location&&['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(d.location)){
-      locEl.value=d.location; filled.push(locEl);
-    }
-    expEl.value=d.expiry||'';
-    syncExpiryState();
-    if(d.expiry) filled.push(expEl);
-    clearTimeout(_voiceFlashTimer);
-    document.querySelectorAll('.draft-flash').forEach(x=>x.classList.remove('draft-flash'));
-    filled.forEach(x=>x.classList.add('draft-flash'));
-    _voiceFlashTimer=setTimeout(()=>filled.forEach(x=>x.classList.remove('draft-flash')),1000);
-    setVoiceStatus('Draft filled — review & tap Add ✓');
-    haptic(10);
+    applyDraftFields(d);
   }catch(e){
     setVoiceStatus('Parse failed: '+e.message);
   }finally{
@@ -2552,15 +3127,18 @@ async function parseReceipt(){
 function renderReceiptReview(){
   const el=document.getElementById('receipt-review');
   if(!receiptItems.length){el.innerHTML='<div class="empty">No items found in that text.</div>';return;}
-  el.innerHTML=receiptItems.map((it,i)=>`
-    <div class="item">
-      <input type="checkbox" id="rc-on-${i}" checked style="width:22px;height:22px;flex:0 0 22px">
+  el.innerHTML=receiptItems.map((it,i)=>{
+    const isFridge=it.fridge!==false;
+    return `
+    <div class="item" style="${isFridge?'':'opacity:.62'}">
+      <input type="checkbox" id="rc-on-${i}" ${isFridge?'checked':''} style="width:22px;height:22px;flex:0 0 22px">
       <div class="grow">
         <input id="rc-name-${i}" value="${escAttr(it.name)}" style="width:100%;box-sizing:border-box">
-        <div class="meta">${esc(it.location)} · expiry +${it.expiry_days}d · $${it.price.toFixed(2)}</div>
+        <div class="meta">${isFridge?esc(it.location):'Non-fridge · unchecked'} · expiry +${it.expiry_days}d · $${it.price.toFixed(2)}</div>
       </div>
       <input id="rc-qty-${i}" type="number" step="any" min="0" value="${it.qty}" style="width:70px;flex:0 0 70px">
-    </div>`).join('')+
+    </div>`;
+  }).join('')+
     `<div class="row" style="margin-top:10px">
        <button onclick="confirmReceipt()">Add selected to inventory</button>
      </div>`;
@@ -2571,9 +3149,10 @@ async function confirmReceipt(){
     if(!document.getElementById('rc-on-'+i).checked) return;
     const d=new Date(); d.setDate(d.getDate()+(it.expiry_days||0));
     const exp=it.expiry_days?localDateStr(d):'';
+    const loc=FRIDGE_LOCS.includes(it.location)?it.location:'Fridge';
     chosen.push({name:document.getElementById('rc-name-'+i).value.trim(),
       qty:parseFloat(document.getElementById('rc-qty-'+i).value)||1,
-      unit:it.unit,location:it.location,expiry:exp,
+      unit:it.unit,location:loc,expiry:exp,
       original:it.original||it.name});
   });
   if(!chosen.length){alert('Nothing selected.');return;}
@@ -3021,11 +3600,11 @@ self.addEventListener('notificationclick', e => {
 
 # ---------- Receipt text parser ----------
 _DEPARTMENTS = {
-    "BAKERY": ("Pantry", 4), "HOT DELI": ("Fridge", 2), "DELI": ("Fridge", 3),
-    "PRODUCE": ("Fridge", 7), "MEAT": ("Fridge", 3), "SEAFOOD": ("Fridge", 2),
-    "DAIRY": ("Fridge", 10), "FROZEN": ("Freezer", 90), "GROCERY": ("Pantry", 30),
-    "GROCERY TAXABLE": ("Pantry", 30), "BEVERAGE": ("Fridge", 14),
-    "SNACKS": ("Pantry", 30), "HOUSEHOLD": ("Pantry", 0),
+    "BAKERY": ("Fridge", 4, False), "HOT DELI": ("Fridge", 2, True), "DELI": ("Fridge", 3, True),
+    "PRODUCE": ("Crisper", 7, True), "MEAT": ("Fridge", 3, True), "SEAFOOD": ("Fridge", 2, True),
+    "DAIRY": ("Fridge", 10, True), "FROZEN": ("Freezer", 90, True), "GROCERY": ("Fridge", 30, False),
+    "GROCERY TAXABLE": ("Fridge", 30, False), "BEVERAGE": ("Door", 14, True),
+    "SNACKS": ("Fridge", 30, False), "HOUSEHOLD": ("Fridge", 0, False),
 }
 _SKIP_WORDS = ("COUPON", "SUBTOTAL", "TOTAL", "TAX", "CHANGE", "CASH", "VISA",
                "MASTERCARD", "AMEX", "DEBIT", "CREDIT", "BALANCE", "SAVINGS",
@@ -3072,7 +3651,7 @@ def parse_receipt(text):
     """
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     items = []
-    location, expiry_days = "Fridge", 7
+    location, expiry_days, is_fridge = "Fridge", 7, True
     i = 0
     while i < len(lines):
         line = re.sub(r"^[^A-Za-z0-9]+", "", lines[i]).strip()
@@ -3080,7 +3659,7 @@ def parse_receipt(text):
         dept = next((d for d in _DEPARTMENTS
                      if upper.startswith(d) and not re.search(r"\d+\.\d{2}", line)), None)
         if dept:
-            location, expiry_days = _DEPARTMENTS[dept]
+            location, expiry_days, is_fridge = _DEPARTMENTS[dept]
             i += 1
             continue
         if any(w in upper for w in _SKIP_WORDS):
@@ -3114,7 +3693,7 @@ def parse_receipt(text):
                       "location": location, "expiry_days": expiry_days,
                       "expiry": (_today() + timedelta(days=expiry_days)).isoformat()
                       if expiry_days else "",
-                      "price": price})
+                      "price": price, "fridge": is_fridge})
         i += 1
     return items[:100]
 
@@ -3195,7 +3774,6 @@ def _today():
     return _now().date()
 
 
-LOCATIONS = ("Fridge", "Freezer", "Door", "Pantry", "Counter", "Cabinet", "Bathroom", "Household")
 GEMINI_KEY_FILE = os.path.join(HERE, "gemini_key.txt")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
@@ -3449,10 +4027,10 @@ def _maybe_ai_icon(item_id, name):
 
 
 RECEIPT_AI_PROMPT = (
-    "This is a grocery receipt photo. Extract only food/grocery items "
-    "(skip bags, coupons, subtotal, tax, total, payment lines). Reply with "
+    "This is a grocery receipt photo. Extract only refrigerated or frozen food items "
+    "(skip dry pantry goods, household/non-food items, bags, coupons, subtotal, tax, total, payment lines). Reply with "
     'JSON only: {"items":[{"name":"clean short name","qty":1,"unit":"Pcs",'
-    '"location":"Fridge, Freezer, Door, Pantry, Counter, Cabinet, Bathroom, or Household","expiry_days":7,"price":0.0}]}. '
+    '"location":"Freezer, Fridge, Crisper, or Door","expiry_days":7,"price":0.0}]}. '
     "unit one of Pcs,lb,oz,kg,g,ml,L,gallon,pack,bag,box,bottle,can,jar,"
     "carton,tray,tub,loaf,bunch,dozen. expiry_days is your estimate of "
     "typical shelf life. If no items, return {\"items\":[]}.")
@@ -3495,6 +4073,7 @@ def _ai_receipt_candidates(img):
             "expiry": (_today() + timedelta(days=days)).isoformat() if days else "",
             "expiry_days": days,
             "price": price if math.isfinite(price) else 0.0,
+            "fridge": True,
         })
     return cands or None
 
@@ -3940,7 +4519,7 @@ class Handler(BaseHTTPRequestHandler):
                          "connect-src 'self'; worker-src 'self'; manifest-src 'self'; "
                          "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
         self.send_header("Permissions-Policy",
-                         "camera=(self), microphone=(), geolocation=(), payment=()")
+                         "camera=(self), microphone=(self), geolocation=(), payment=()")
         if not (extra and "Cache-Control" in extra):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Vary", "Accept-Encoding")
@@ -4362,6 +4941,39 @@ class Handler(BaseHTTPRequestHandler):
                              (int(time.time()), item_id))
                 conn.commit()
             return self._json({"ok": True})
+        if path == "/api/voice":
+            if not self._scan_allowed():
+                return self._json({"error": "Too many requests. Wait a few minutes."}, 429)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._json({"error": "invalid content length"}, 400)
+            if n <= 0 or n > MAX_VOICE_BYTES:
+                return self._json({"error": "audio too large" if n > MAX_VOICE_BYTES else "empty audio"},
+                                  413 if n > MAX_VOICE_BYTES else 400)
+            raw_audio = self._read(n)
+            qs = parse_qs(urlparse(self.path).query)
+            mode = (qs.get("mode") or ["search"])[0].strip().lower()
+            if mode not in ("search", "draft"):
+                mode = "search"
+            try:
+                transcript = _transcribe_wav(raw_audio)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+            except RuntimeError:
+                return self._json({"error": "Offline voice model not installed on Pi",
+                                   "code": "vosk_unavailable"}, 501)
+            if mode == "search":
+                return self._json({"text": transcript})
+            today_obj = None
+            raw_today = ((qs.get("today") or [""])[0]).strip()[:10]
+            if raw_today:
+                try:
+                    today_obj = date.fromisoformat(raw_today)
+                except ValueError:
+                    today_obj = None
+            draft = parse_spoken_item(transcript[:300], today=today_obj) if transcript else None
+            return self._json({"text": transcript, "draft": draft})
         if path == "/api/parse-item":
             d = self._body()
             if d is None:
@@ -4678,6 +5290,8 @@ class Handler(BaseHTTPRequestHandler):
                     allowed["dim"] = str(max(0, min(90, int(float(d["dim"])))))
                 except (TypeError, ValueError):
                     pass
+            if "door_note" in d and isinstance(d["door_note"], str):
+                allowed["door_note"] = re.sub(r"\s+", " ", d["door_note"]).strip()[:120]
             global _tz_cache
             if "timezone" in allowed:
                 _tz_cache = allowed["timezone"]
@@ -4801,32 +5415,34 @@ class Handler(BaseHTTPRequestHandler):
                     prior = conn.execute(
                         "SELECT * FROM history WHERE name=? COLLATE NOCASE "
                         "ORDER BY id DESC LIMIT 1", (row["name"],)).fetchone()
-                # defaults by store section, refined by preset/prior item
+                # defaults by store section, refined by preset/prior item (fridge-only zones)
                 section_defaults = {
-                    "Produce": ("Fridge", 7), "Meat": ("Fridge", 3),
+                    "Produce": ("Crisper", 7), "Meat": ("Fridge", 3),
                     "Seafood": ("Fridge", 2), "Dairy & Eggs": ("Fridge", 10),
-                    "Frozen": ("Freezer", 90), "Bakery": ("Pantry", 5),
-                    "Pantry": ("Pantry", 180), "Other": ("Fridge", 7)}
+                    "Frozen": ("Freezer", 90), "Bakery": ("Fridge", 5),
+                    "Pantry": ("Fridge", 14), "Other": ("Fridge", 7)}
                 location, expiry_days = section_defaults.get(
                     _section(row["name"]), ("Fridge", 7))
                 unit = row["unit"]
                 kind = None
                 if prior is not None:
-                    location = prior["location"] or location
+                    if prior["location"] in LOCATIONS:
+                        location = prior["location"]
                     unit = unit or prior["unit"]
                     try:
                         kind = prior["kind"]
                     except (IndexError, KeyError):
                         kind = None
                 if preset is not None:
-                    location = preset["location"]
+                    if preset["location"] in LOCATIONS:
+                        location = preset["location"]
                     unit = unit or preset["unit"]
                     if preset["expiry_days"]:
                         expiry_days = preset["expiry_days"]
                 expiry = (_today() + timedelta(days=expiry_days)).isoformat() \
                     if expiry_days else ""
-                if not kind:
-                    kind = "household" if location in ("Household", "Bathroom") else "raw"
+                if kind not in ("raw", "cooked"):
+                    kind = "raw"
                 cur = conn.execute(
                     "INSERT INTO items (name, qty, unit, location, expiry, added, kind) VALUES (?,?,?,?,?,?,?)",
                     (row["name"], row["qty"], unit, location, expiry,
@@ -4921,6 +5537,17 @@ class Handler(BaseHTTPRequestHandler):
             if cur.rowcount == 0:
                 return self._json({"error": "not found"}, 404)
             return self._json({"ok": True})
+        if "location" in d and "delta" not in d:
+            loc = str(d.get("location") or "").strip()
+            if loc not in LOCATIONS:
+                return self._json({"error": "invalid fridge compartment"}, 400)
+            with db() as conn:
+                cur = conn.execute("UPDATE items SET location=? WHERE id=?",
+                                   (loc, int(parts[2])))
+                conn.commit()
+            if cur.rowcount == 0:
+                return self._json({"error": "not found"}, 404)
+            return self._json({"ok": True, "location": loc})
         try:
             delta = float(d.get("delta", 0))
             if not math.isfinite(delta) or abs(delta) > MAX_QTY:
@@ -4939,11 +5566,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "login required"}, 401)
         parts = urlparse(self.path).path.strip("/").split("/")
         if parts == ["api", "background"]:
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             bg = _bg_path()
             if bg is not None:
                 os.remove(bg)
             return self._json({"ok": True})
         if parts == ["api", "door-photo"]:
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
             door = _door_path()
             if door is not None:
                 os.remove(door)
