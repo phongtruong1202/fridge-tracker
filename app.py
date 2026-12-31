@@ -39,8 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.37"
-APP_UPDATED = "2026-12-30 21:20 PST"
+APP_VERSION = "5.38"
+APP_UPDATED = "2026-12-31 14:48 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -630,7 +630,9 @@ def _init_db():
             priority INTEGER NOT NULL DEFAULT 0,
             created TEXT NOT NULL DEFAULT '',
             item_id INTEGER,
-            planned_qty REAL NOT NULL DEFAULT 0
+            planned_qty REAL NOT NULL DEFAULT 0,
+            target_date TEXT NOT NULL DEFAULT '',
+            item_ids_json TEXT NOT NULL DEFAULT '[]'
         )"""
     )
     cpcols = [r[1] for r in conn.execute("PRAGMA table_info(cook_plan)")]
@@ -638,6 +640,10 @@ def _init_db():
         conn.execute("ALTER TABLE cook_plan ADD COLUMN item_id INTEGER")
     if "planned_qty" not in cpcols:
         conn.execute("ALTER TABLE cook_plan ADD COLUMN planned_qty REAL NOT NULL DEFAULT 0")
+    if "target_date" not in cpcols:
+        conn.execute("ALTER TABLE cook_plan ADD COLUMN target_date TEXT NOT NULL DEFAULT ''")
+    if "item_ids_json" not in cpcols:
+        conn.execute("ALTER TABLE cook_plan ADD COLUMN item_ids_json TEXT NOT NULL DEFAULT '[]'")
     if conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0] == 0:
         conn.executemany(
             "INSERT OR IGNORE INTO presets (name, qty, unit, location, expiry_days) VALUES (?,?,?,?,?)",
@@ -754,6 +760,227 @@ def _filter_pantry_basics(items_list):
     return out[:10]
 
 
+_ING_PREP_WORDS = frozenset({
+    "fresh", "organic", "raw", "frozen", "cooked", "baby", "chopped", "diced",
+    "sliced", "minced", "grated", "shredded", "crushed", "peeled", "whole",
+    "large", "medium", "small", "extra", "boneless", "skinless", "lean",
+    "plain", "unsalted", "salted", "fillet", "fillets", "clove", "cloves",
+    "leaf", "leaves", "stalk", "stalks", "head", "heads", "sprig", "sprigs",
+    "ripe", "unsweetened", "natural", "free", "range", "cage", "wild", "caught",
+    "some", "more", "little", "bit", "of", "the", "a", "an",
+})
+
+
+def _singular_tok(w):
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 4 and w.endswith(("oes", "ches", "shes", "xes")):
+        return w[:-2]
+    if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
+
+
+def _ing_tokens(text):
+    s = unicodedata.normalize("NFC", str(text or "")).strip().lower()
+    s = re.sub(r"\([^)]*\)", "", s)
+    s = _PANTRY_LEAD_RE.sub("", s)
+    raw = [_singular_tok(w) for w in re.findall(r"[^\W_]{2,}", s, re.UNICODE)]
+    core = [w for w in raw if w not in _ING_PREP_WORDS]
+    return set(core if core else raw)
+
+
+def _match_fridge_item(ing_text, inv_rows):
+    """Match an ingredient string to a live fridge item row, or None."""
+    ing_toks = _ing_tokens(ing_text)
+    if not ing_toks:
+        return None
+    best = None
+    best_score = -1
+    for idx, r in enumerate(inv_rows):
+        item_toks = _ing_tokens(r["name"])
+        if not item_toks:
+            continue
+        if ing_toks == item_toks:
+            score = 100
+        elif ing_toks < item_toks:
+            score = 75 - min(15, len(item_toks) - len(ing_toks))
+        elif len(item_toks) >= 2 and item_toks < ing_toks:
+            score = 62 - min(10, len(ing_toks) - len(item_toks))
+        else:
+            continue
+        # Prefer raw/fresh ingredients over cooked leftovers unless exact match
+        kind = str(r["kind"] or "raw").lower() if "kind" in r.keys() else "raw"
+        if kind != "cooked":
+            score += 4
+        # Tie-break by soonest expiry (inv_rows is already ordered expiry ASC)
+        key = (score, -idx)
+        if best is None or key > best_score:
+            best = r
+            best_score = key
+    return best
+
+
+def _valid_target_date(raw):
+    s = str(raw or "").strip()[:10]
+    if not s:
+        return ""
+    try:
+        date.fromisoformat(s)
+        return s
+    except ValueError:
+        return None
+
+
+def _reconcile_plan_ingredients(inv_rows, raw_ids=None, raw_uses=None, raw_missing=None,
+                                prompt_text="", keep_basics=False, preserve_prompt_basics=False):
+    """Partition plan ingredients into green matched fridge_item_ids and yellow missing list."""
+    by_id = {int(r["id"]): r for r in inv_rows}
+    matched_ids = []
+    seen_ids = set()
+
+    def _add_id(iid):
+        if iid in by_id and iid not in seen_ids:
+            seen_ids.add(iid)
+            matched_ids.append(iid)
+
+    for x in (raw_ids or []):
+        try:
+            _add_id(int(x))
+        except (TypeError, ValueError):
+            pass
+
+    extra_uses = []
+    seen_extra = set()
+    for raw in (raw_uses or []):
+        txt = str(raw or "").strip()[:60]
+        if not txt:
+            continue
+        hit = _match_fridge_item(txt, inv_rows)
+        if hit is not None:
+            _add_id(int(hit["id"]))
+        else:
+            low = txt.lower()
+            if low not in seen_extra:
+                seen_extra.add(low)
+                extra_uses.append(txt)
+
+    prompt_low = unicodedata.normalize("NFC", str(prompt_text or "")).lower()
+    if prompt_low.strip():
+        p_toks = set(_singular_tok(w) for w in re.findall(r"[^\W_]{2,}", prompt_low, re.UNICODE))
+        for r in inv_rows:
+            it_toks = _ing_tokens(r["name"])
+            if it_toks and it_toks <= p_toks:
+                _add_id(int(r["id"]))
+
+    missing = []
+    seen_miss = set()
+    for raw in (raw_missing or []):
+        txt = str(raw or "").strip()[:60]
+        if not txt:
+            continue
+        hit = _match_fridge_item(txt, inv_rows)
+        if hit is not None:
+            _add_id(int(hit["id"]))
+            continue
+        if not keep_basics and _is_pantry_basic(txt):
+            if not (preserve_prompt_basics and txt.lower() in prompt_low):
+                continue
+        low = txt.lower()
+        if low not in seen_miss:
+            seen_miss.add(low)
+            missing.append(txt)
+
+    uses = [by_id[iid]["name"] for iid in matched_ids]
+    uses_low = {u.lower() for u in uses}
+    for u in extra_uses:
+        if u.lower() not in uses_low:
+            uses.append(u)
+            uses_low.add(u.lower())
+    return matched_ids[:24], uses[:24], missing[:20]
+
+
+def _local_cook_plan_assist(inv_rows, prompt_text, cur):
+    """Deterministic offline AI-dish fallback for New/Edit Cook Plan modal."""
+    p = unicodedata.normalize("NFC", str(prompt_text or "")).strip()
+    p_low = p.lower()
+    cur_title = str(cur.get("title") or "").strip()[:120]
+    cur_ids = cur.get("fridge_item_ids") if isinstance(cur.get("fridge_item_ids"), list) else []
+    cur_missing = cur.get("missing") if isinstance(cur.get("missing"), list) else []
+    cur_notes = str(cur.get("steps") or cur.get("notes") or "").strip()[:800]
+
+    is_revise = bool(cur_title) and any(
+        k in p_low for k in ("add ", "also ", "include ", "make it ", "revise", "update", "more ", "less ", "spicy", "swap", "change", "without ")
+    )
+    seed_ids = list(cur_ids) if is_revise else []
+    seed_missing = list(cur_missing) if is_revise else []
+
+    # Pull explicit ingredient mentions after "with", "using", "add", "plus", "and"
+    extracted = []
+    for m in re.finditer(r"(?:\bwith\b|\busing\b|\badd\b|\bplus\b|\binclude\b)\s+([^.!?;]+)", p, re.IGNORECASE):
+        chunk = m.group(1)
+        for part in re.split(r",|\band\b|\b&\b", chunk, flags=re.IGNORECASE):
+            cand = re.sub(r"\b(?:to the dish|to this|for dinner|for lunch|for breakfast|please|some|extra|a little)\b", "", part, flags=re.IGNORECASE).strip(" .,-")
+            if 2 <= len(cand) <= 45 and len(cand.split()) <= 4:
+                extracted.append(cand)
+
+    # Also scan prompt words against fridge items (including single-word hits like "salmon" -> "Salmon Steak")
+    p_words = [w for w in re.findall(r"[^\W_]{3,}", p_low, re.UNICODE)
+               if w not in ("with", "from", "that", "this", "make", "cook", "dish", "meal", "plan", "dinner", "lunch", "breakfast", "quick", "easy", "healthy", "spicy", "using", "some", "have", "fridge", "please", "want", "high", "protein", "low", "carb")]
+    for w in p_words:
+        hit = _match_fridge_item(w, inv_rows)
+        if hit is not None:
+            seed_ids.append(int(hit["id"]))
+
+    matched_ids, uses, missing = _reconcile_plan_ingredients(
+        inv_rows,
+        raw_ids=seed_ids,
+        raw_missing=seed_missing + extracted,
+        prompt_text=p,
+        keep_basics=False,
+        preserve_prompt_basics=True,
+    )
+    # If nothing matched yet, pick top 2-3 relevant/soonest-expiring fridge items
+    if not matched_ids and inv_rows:
+        ranked_ids, _ = _local_ai_sort(inv_rows, p)
+        by_id = {int(r["id"]): r for r in inv_rows}
+        pick_ids = [iid for iid in ranked_ids if iid in by_id and str(by_id[iid]["kind"] or "raw") != "cooked"][:3]
+        if not pick_ids:
+            pick_ids = ranked_ids[:2]
+        matched_ids, uses, missing = _reconcile_plan_ingredients(
+            inv_rows, raw_ids=pick_ids, raw_missing=missing, keep_basics=False, preserve_prompt_basics=True
+        )
+
+    if is_revise and cur_title:
+        dish_name = cur_title
+    else:
+        # Derive concise dish name from prompt or matched fridge items
+        clean_p = re.sub(r"^(?:make|cook|create|plan|suggest|give me|draft|build|prepare)\s+(?:a|an|me|some)?\s*", "", p, flags=re.IGNORECASE).strip(" .!?")
+        if 3 <= len(clean_p) <= 55 and len(clean_p.split()) <= 7:
+            dish_name = clean_p[:1].upper() + clean_p[1:]
+        elif uses:
+            dish_name = " & ".join(uses[:2]) + (" Bowl" if "bowl" in p_low else " Soup" if "soup" in p_low else " Stir-Fry" if "stir" in p_low else " Skillet")
+        else:
+            dish_name = clean_p[:55] or "Custom Home Dish"
+
+    if is_revise and cur_notes:
+        notes = (cur_notes.rstrip(".") + ". Updated: " + p[:180])[:800]
+    else:
+        use_str = ", ".join(uses[:4]) if uses else "your ingredients"
+        miss_str = (f" Pick up {', '.join(missing[:4])} before cooking." if missing else "")
+        style_hint = " Keep it quick over medium-high heat." if any(k in p_low for k in ("quick", "fast", "stir")) else " Season well and cook until tender."
+        notes = f"Prep and combine {use_str}.{style_hint}{miss_str}"[:800]
+
+    return {
+        "dish_name": dish_name[:120],
+        "fridge_item_ids": matched_ids,
+        "uses": uses,
+        "missing_ingredients": missing,
+        "notes": notes,
+        "source": "local",
+    }
+
+
 def _serialize_cook_plan(row):
     try:
         uses = json.loads(row["uses_json"] or "[]")
@@ -763,9 +990,31 @@ def _serialize_cook_plan(row):
         missing = json.loads(row["missing_json"] or "[]")
     except Exception:
         missing = []
+    try:
+        raw_ids = json.loads(row["item_ids_json"] or "[]") if "item_ids_json" in row.keys() else []
+    except Exception:
+        raw_ids = []
+    item_ids = []
+    for x in (raw_ids if isinstance(raw_ids, list) else []):
+        try:
+            xi = int(x)
+            if xi not in item_ids:
+                item_ids.append(xi)
+        except (TypeError, ValueError):
+            pass
+    legacy_id = row["item_id"] if "item_id" in row.keys() else None
+    if legacy_id is not None:
+        try:
+            li = int(legacy_id)
+            if li not in item_ids:
+                item_ids.insert(0, li)
+        except (TypeError, ValueError):
+            pass
     return {
         "id": row["id"],
         "title": row["title"],
+        "target_date": (row["target_date"] or "") if "target_date" in row.keys() else "",
+        "fridge_item_ids": item_ids,
         "uses": uses if isinstance(uses, list) else [],
         "missing": missing if isinstance(missing, list) else [],
         "steps": row["steps"] or "",
@@ -774,7 +1023,7 @@ def _serialize_cook_plan(row):
         "diet": row["diet"] or "none",
         "priority": int(row["priority"] or 0),
         "created": row["created"] or "",
-        "item_id": row["item_id"] if "item_id" in row.keys() else None,
+        "item_id": legacy_id,
         "planned_qty": float(row["planned_qty"] or 0) if "planned_qty" in row.keys() else 0.0,
     }
 
@@ -1021,7 +1270,8 @@ PAGE = """<!doctype html>
     border-top:1px solid var(--border)}
   main{padding-bottom:96px}
   body.splash .tabs{opacity:0;pointer-events:none}
-  .urgent-strip{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .urgent-strip{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .urgent-strip:empty{display:none;margin-bottom:0}
   .urgent-pill{flex:0 0 auto;font-size:14px;padding:8px 14px;border-radius:999px;
     font-weight:700;border:1px solid var(--border);background:var(--card);color:var(--muted)}
   .urgent-pill.exp{background:rgba(220,38,38,.14);color:#dc2626}
@@ -1339,6 +1589,8 @@ PAGE = """<!doctype html>
   .sp-pill{padding:6px 11px;border-radius:999px;font-size:12.5px;font-weight:600;min-height:32px;
     background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
   .sp-pill.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .sp-pill.sp-cook{border-color:rgba(234,179,8,.48)}
+  .sp-pill.sp-cook.on{background:#d97706;color:#fff;border-color:#d97706}
   .sp-foot{display:flex;align-items:center;justify-content:space-between;padding-top:9px;
     border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)}
   .sp-reset{background:transparent;border:0;color:var(--accent-hi);font-size:12.5px;font-weight:700;padding:4px 6px}
@@ -1451,8 +1703,9 @@ PAGE = """<!doctype html>
     background:var(--card);border:1px solid var(--border);cursor:pointer;
     transition:transform .14s ease,opacity .18s ease,border-color .15s ease}
   .list-row:active{transform:scale(.98)}
+  .list-row.in-plan{border-color:rgba(234,179,8,.55);background:color-mix(in srgb,rgba(234,179,8,.10) 45%,var(--card))}
   .list-row.cooked{background:rgba(249,115,22,.10);border-color:rgba(234,88,12,.42)}
-  .list-row.expired-item{border:2px solid #dc2626;background:rgba(220,38,38,.12)}
+  .list-row.expired-item{border:1.5px solid rgba(220,38,38,.6);background:rgba(220,38,38,.10)}
   .list-row.item-leave{opacity:0;transform:translateX(20px);pointer-events:none}
   .list-row .lr-grow{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
   .list-row .lr-name{font-size:15px;font-weight:700;line-height:1.22;color:var(--text);overflow-wrap:anywhere}
@@ -1464,6 +1717,7 @@ PAGE = """<!doctype html>
     background:rgba(100,116,139,.35)}
   .shelf-block{margin-top:6px}
   .shelf-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;padding:0 2px}
+  .shelf-grid.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
   .shelf-ledge{height:7px;margin-top:4px;border-radius:4px;
     border-top:1px solid rgba(255,255,255,.88);border-bottom:1px solid rgba(100,116,139,.25);
     background:linear-gradient(180deg,rgba(255,255,255,.82),rgba(186,230,253,.42) 55%,rgba(148,163,184,.22))}
@@ -1481,6 +1735,7 @@ PAGE = """<!doctype html>
     border:1px solid var(--border);cursor:pointer;min-width:0;
     transition:transform .14s ease,opacity .18s ease,border-color .15s ease}
   .shelf-item:active{transform:scale(.96)}
+  .shelf-item.in-plan{border-color:rgba(234,179,8,.55);background:color-mix(in srgb,rgba(234,179,8,.10) 45%,var(--card))}
   .shelf-item.sel{border:2px solid var(--accent);background:var(--input)}
   .shelf-item.item-leave{opacity:0;transform:scale(.88);pointer-events:none}
   .shelf-item.cooked{background:rgba(249,115,22,.10);border:1px solid rgba(234,88,12,.42)}
@@ -1495,33 +1750,54 @@ PAGE = """<!doctype html>
     background:#e0f2fe;color:#075985;white-space:nowrap;font-variant-numeric:tabular-nums}
   .shelf-item .si-exp.soon{background:#ffedd5;color:#c2410c}
   .shelf-item .si-exp.expired{background:#dc2626;color:#fff}
-  .shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;padding:0 2px}
-  .shelf-spotlight>.shelf-item{height:100%;justify-content:center;gap:6px}
-  .shelf-tray{grid-column:2 / -1;height:100%;margin:0;padding:9px 11px;border-radius:14px;background:var(--input);
-    border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:6px;min-width:0;
+  .detail-full{width:100%}
+  .detail-block{padding:0 2px}
+  body.has-sel main{padding-bottom:118px}
+  .hand-hold{position:relative;padding:38px 0 90px 48px;margin:2px 0;
+    transition:transform .22s cubic-bezier(.22,1,.36,1),opacity .18s ease}
+  .hand-hold.entering{transform:translateX(-20px);opacity:.25}
+  .hand-card-box{position:relative;width:100%}
+  .hand-card-box>.shelf-tray{position:relative;border-radius:10px 16px 16px 10px}
+  .hand-grip-img{position:absolute;left:0;top:-23.53%;height:191.76%;width:auto;max-width:none;
+    transform:translateX(-48.2%);z-index:3;pointer-events:none;user-select:none;display:block}
+  .shelf-tray{width:100%;margin:0;padding:12px 13px;border-radius:16px;background:var(--input);
+    border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-width:0;
     transition:opacity .15s ease,transform .15s ease}
-  .shelf-tray .st-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-  .shelf-tray .st-head-main{display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1}
-  .shelf-tray .st-title-col{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
-  .shelf-tray .st-name{font-size:15.5px;font-weight:800;line-height:1.2;overflow-wrap:anywhere}
+  .shelf-tray .st-top{display:flex;align-items:center;gap:12px;width:100%;min-width:0}
+  .shelf-tray .st-hero-ico{flex:0 0 68px;width:68px;height:68px;display:flex;align-items:center;justify-content:center}
+  .shelf-tray .st-hero-ico .thumb,.shelf-tray .st-hero-ico .thumb-emoji{width:68px;height:68px;flex:0 0 68px;border-radius:16px}
+  .shelf-tray .st-hero-ico .thumb-emoji{font-size:36px}
+  .shelf-tray .st-right-col{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px}
+  .shelf-tray .st-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+  .shelf-tray .st-name{font-size:16px;font-weight:800;line-height:1.2;overflow-wrap:anywhere;min-width:0;flex:1}
   .shelf-tray .st-head-btns{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
-  .shelf-tray .st-ico-btn,.shelf-tray .st-close{width:28px;height:28px;flex:0 0 28px;padding:0;border-radius:999px;
+  .shelf-tray .st-ico-btn,.shelf-tray .st-close{width:30px;height:30px;flex:0 0 30px;padding:0;border-radius:999px;
     background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);font-size:14px;line-height:1;
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
   .shelf-tray .st-close{color:var(--muted)}
-  .shelf-tray .st-exp{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;font-size:12px;line-height:1.25}
-  .shelf-tray .st-exp-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
-    font-size:12px;font-weight:700;background:#e0f2fe;color:#075985;border:1px solid rgba(2,132,199,.28)}
-  .shelf-tray .st-exp-pill.soon{background:#fff7ed;color:#b45309;border-color:rgba(245,158,11,.45)}
-  .shelf-tray .st-exp-pill.expired{background:#fef2f2;color:#b91c1c;border-color:rgba(220,38,38,.45)}
-  .shelf-tray .st-exp-pill.none{background:var(--ghost-bg);color:var(--muted);border-color:var(--ghost-border)}
-  :root[data-theme="dark"] .shelf-tray .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
-  :root[data-theme="dark"] .shelf-tray .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
-  :root[data-theme="dark"] .shelf-tray .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
+  .shelf-tray .cooked-badge,.list-row .cooked-badge{background:rgba(249,115,22,.16);color:#c2410c;
+    border:1px solid rgba(249,115,22,.45);font-size:11px;font-weight:700;border-radius:999px;
+    padding:2px 8px;margin-left:6px;vertical-align:1px}
+  :root[data-theme="dark"] .shelf-tray .cooked-badge,:root[data-theme="dark"] .list-row .cooked-badge{
+    background:rgba(249,115,22,.18);color:#fdba74;border-color:rgba(249,115,22,.48)}
   @media (prefers-color-scheme:dark){
-    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
-    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
-    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
+    :root:not([data-theme="light"]) .shelf-tray .cooked-badge,:root:not([data-theme="light"]) .list-row .cooked-badge{
+      background:rgba(249,115,22,.18);color:#fdba74;border-color:rgba(249,115,22,.48)}
+  }
+  .shelf-tray .st-exp{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;font-size:12px;line-height:1.25}
+  .shelf-tray .st-exp-pill,.st-exp-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+    font-size:12px;font-weight:700;background:#e0f2fe;color:#075985;border:1px solid rgba(2,132,199,.28);
+    white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+  .shelf-tray .st-exp-pill.soon,.st-exp-pill.soon{background:#fff7ed;color:#b45309;border-color:rgba(245,158,11,.45)}
+  .shelf-tray .st-exp-pill.expired,.st-exp-pill.expired{background:#fef2f2;color:#b91c1c;border-color:rgba(220,38,38,.45)}
+  .shelf-tray .st-exp-pill.none,.st-exp-pill.none{background:var(--ghost-bg);color:var(--muted);border-color:var(--ghost-border)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill,:root[data-theme="dark"] .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill.soon,:root[data-theme="dark"] .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
+  :root[data-theme="dark"] .shelf-tray .st-exp-pill.expired,:root[data-theme="dark"] .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill,:root:not([data-theme="light"]) .st-exp-pill{background:rgba(14,165,233,.18);color:#bae6fd;border-color:rgba(56,189,248,.38)}
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.soon,:root:not([data-theme="light"]) .st-exp-pill.soon{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.45)}
+    :root:not([data-theme="light"]) .shelf-tray .st-exp-pill.expired,:root:not([data-theme="light"]) .st-exp-pill.expired{background:rgba(220,38,38,.24);color:#fecaca;border-color:rgba(248,113,113,.45)}
   }
   .st-added-wrap{position:relative;display:inline-flex;align-items:center}
   .st-added-btn{background:transparent;border:0;padding:1px 0;color:var(--muted);font-size:12px;font-weight:600;
@@ -1531,8 +1807,7 @@ PAGE = """<!doctype html>
     padding:6px 11px;border-radius:10px;background:var(--pop);color:var(--text);
     border:1px solid var(--ghost-border);font-size:12.5px;font-weight:500}
   .st-added-wrap.open .st-added-pop,.st-added-wrap:hover .st-added-pop{display:block}
-  .st-mid-row{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;flex-wrap:wrap}
-  .st-mid-right{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
+  .st-mid-row{display:flex;align-items:center;justify-content:flex-start;gap:6px;width:100%;flex-wrap:wrap}
   .st-plan-wrap{position:relative;display:inline-flex}
   .st-plan-btn{height:32px;padding:0 11px;border-radius:999px;font-size:12.5px;font-weight:600;
     background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
@@ -1540,7 +1815,7 @@ PAGE = """<!doctype html>
   .st-plan-btn.planned{background:rgba(234,179,8,.18);color:#a16207;border-color:rgba(234,179,8,.55)}
   :root[data-theme="dark"] .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}}
-  .st-plan-pop{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:16;width:226px;
+  .st-plan-pop{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:16;width:226px;max-width:calc(100vw - 44px);
     padding:10px;border-radius:12px;background:var(--pop);border:1px solid rgba(234,179,8,.55);
     flex-direction:column;gap:8px}
   .st-plan-wrap.open .st-plan-pop{display:flex}
@@ -1597,13 +1872,48 @@ PAGE = """<!doctype html>
     background:transparent;color:var(--text);border:0;cursor:pointer}
   .st-move-opt:hover{background:var(--ghost-bg)}
   .st-div{border-top:1px solid var(--border);margin:0}
-  .shelf-tray .st-acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;width:100%}
-  .st-shop-btn{flex:1 1 140px;justify-content:center;background:#fff7e6;color:#92400e;border:1px solid #f59e0b;border-radius:999px;
-    font-size:12.5px;font-weight:700;padding:6px 12px;min-height:32px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .shelf-tray .st-acts{display:flex;gap:8px;flex-wrap:nowrap;align-items:center;width:100%}
+  .st-shop-btn{flex:1 1 0;min-width:0;justify-content:center;background:#fff7e6;color:#92400e;border:1px solid #f59e0b;border-radius:999px;
+    font-size:13px;font-weight:700;padding:8px 14px;min-height:36px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
   :root[data-theme="dark"] .st-shop-btn{background:rgba(245,158,11,.15);color:#fde68a;border-color:rgba(245,158,11,.5)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-shop-btn{background:rgba(245,158,11,.15);color:#fde68a;border-color:rgba(245,158,11,.5)}}
-  .st-used-btn{flex:0 0 auto;border-radius:999px;font-size:12.5px;font-weight:700;padding:6px 16px;min-height:32px;white-space:nowrap}
-  .st-toss-btn{background:#7f1d1d;color:#fff;border:0;border-radius:999px;font-size:12px;font-weight:700;padding:6px 12px;min-height:32px;white-space:nowrap}
+  .st-shop-btn.added{background:rgba(34,197,94,.16);color:#15803d;border-color:rgba(34,197,94,.55)}
+  :root[data-theme="dark"] .st-shop-btn.added{background:rgba(34,197,94,.18);color:#86efac;border-color:rgba(74,222,128,.5)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-shop-btn.added{background:rgba(34,197,94,.18);color:#86efac;border-color:rgba(74,222,128,.5)}}
+  .st-used-btn{flex:0 0 auto;border-radius:999px;font-size:13px;font-weight:700;padding:8px 18px;min-height:36px;white-space:nowrap}
+  .st-toss-btn{flex:0 0 auto;background:#7f1d1d;color:#fff;border:0;border-radius:999px;font-size:12.5px;font-weight:700;padding:8px 14px;min-height:36px;white-space:nowrap}
+  @media (max-width:520px){
+    .hand-hold{padding:35px 0 82px 36px}
+    .hand-hold .st-hero-ico{flex:0 0 56px;width:56px;height:56px}
+    .hand-hold .st-hero-ico .thumb,.hand-hold .st-hero-ico .thumb-emoji{width:56px;height:56px;flex:0 0 56px;border-radius:14px}
+    .hand-hold .st-hero-ico .thumb-emoji{font-size:30px}
+    .shelf-tray{padding:10px 9px;gap:8px}
+    .shelf-tray .st-top{gap:8px}
+    .shelf-tray .st-right-col{gap:5px}
+    .shelf-tray .st-name{font-size:15px}
+    .shelf-tray .st-ico-btn,.shelf-tray .st-close{width:28px;height:28px;flex:0 0 28px}
+    .shelf-tray .st-exp{gap:4px 6px}
+    .shelf-tray .st-exp-pill{font-size:11px;padding:2px 8px}
+    .shelf-tray .st-added-btn{font-size:11px}
+    .shelf-tray .st-mid-row{gap:4px}
+    .shelf-tray .st-stepper{height:28px}
+    .shelf-tray .st-stepper button{width:21px;height:26px;font-size:14px}
+    .shelf-tray .st-stepper .qty{padding:0 5px;min-width:28px;font-size:11px;line-height:26px}
+    .shelf-tray .st-plan-btn,.shelf-tray .st-move-trigger{height:28px;padding:0 7px;font-size:10.5px;gap:3px}
+    .shelf-tray .st-acts{gap:6px}
+    .shelf-tray .st-shop-btn{font-size:11.5px;padding:7px 9px;min-height:34px;gap:4px;overflow:hidden;text-overflow:ellipsis}
+    .shelf-tray .st-used-btn{font-size:11.5px;padding:7px 12px;min-height:34px}
+    .shelf-tray .st-toss-btn{font-size:11px;padding:7px 9px;min-height:34px}
+    .shelf-tray .st-acts.has-toss{gap:4px}
+    .shelf-tray .st-acts.has-toss .st-shop-btn{font-size:10.5px;padding:7px 7px;gap:3px}
+    .shelf-tray .st-acts.has-toss .st-toss-btn{font-size:10.5px;padding:7px 8px}
+    .shelf-tray .st-acts.has-toss .st-used-btn{font-size:10.5px;padding:7px 9px}
+    .list-row{gap:8px;padding:9px 10px}
+    .list-row .st-exp-pill{font-size:11px;padding:2px 8px}
+    .list-row .st-stepper{height:30px}
+    .list-row .st-stepper button{width:26px;height:28px;font-size:15px}
+    .list-row .st-stepper .qty{padding:0 7px;min-width:36px;font-size:12px;line-height:28px}
+  }
   .move-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%}
   .move-row span{font-size:12px;font-weight:600;color:var(--muted)}
   .move-btn{font-size:12px!important;padding:6px 10px!important;border-radius:999px!important;min-height:32px}
@@ -1630,6 +1940,119 @@ PAGE = """<!doctype html>
   .cp-acts button{font-size:12.5px;padding:6px 11px;border-radius:999px;min-height:32px}
   .cp-prio-btn.on{background:#f59e0b!important;color:#fff!important;border-color:#f59e0b!important}
   .cook-sec-title{font-size:16px;font-weight:800;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .cook-acc{padding:0;overflow:hidden}
+  .cook-acc-bar{display:flex;align-items:center;gap:8px;padding:12px 14px}
+  .cook-acc-head{flex:1;min-width:0;padding:0;font-size:16px;font-weight:800}
+  .cook-acc-left{display:inline-flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
+  .cook-acc-ico{width:34px;height:34px;border-radius:10px;background:var(--soft);display:inline-flex;
+    align-items:center;justify-content:center;font-size:17px;flex:0 0 auto}
+  .cook-acc-title{font-size:16px;font-weight:800;color:var(--text)}
+  .cook-count-pill{font-size:12px;font-weight:700;padding:3px 9px;border-radius:999px;
+    background:var(--soft);color:var(--accent);white-space:nowrap}
+  .cook-acc-body{padding:0 14px 14px;border-top:1px solid var(--border)}
+  .cp-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 0 10px}
+  .cp-new-btn{font-size:13.5px;font-weight:700;padding:8px 14px;border-radius:999px;min-height:36px}
+  .cp-ai-btn{font-size:13.5px;font-weight:700;padding:8px 14px;border-radius:999px;min-height:36px;
+    background:rgba(139,92,246,.12);color:#6d28d9;border:1.5px solid #8b5cf6}
+  :root[data-theme="dark"] .cp-ai-btn{background:rgba(139,92,246,.18);color:#c4b5fd;border-color:#a78bfa}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-ai-btn{background:rgba(139,92,246,.18);color:#c4b5fd;border-color:#a78bfa}}
+  .cp-meta-txt{margin-left:auto;font-size:12px;font-weight:600;color:var(--muted)}
+  .cp-empty{text-align:center;padding:18px 10px;border-radius:12px;border:1px dashed var(--border);
+    color:var(--muted);font-size:14px;display:flex;flex-direction:column;align-items:center;gap:10px}
+  .cp-empty button{font-size:14px;padding:8px 16px;border-radius:999px}
+  .cp-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;flex:0 0 auto}
+  .cp-date-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;
+    font-size:11.5px;font-weight:700;background:var(--soft);color:var(--accent);white-space:nowrap}
+  .cp-ing-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
+  .cp-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;
+    font-size:12px;font-weight:700;line-height:1.25;border:1px solid transparent;max-width:100%}
+  .cp-chip-in{background:rgba(34,197,94,.14);color:#15803d;border-color:rgba(34,197,94,.48)}
+  .cp-chip-miss{background:#fff7e6;color:#92400e;border-color:rgba(234,179,8,.6)}
+  .cp-chip-extra{background:var(--ghost-bg);color:var(--muted);border-color:var(--ghost-border)}
+  :root[data-theme="dark"] .cp-chip-in{background:rgba(34,197,94,.18);color:#4ade80;border-color:rgba(74,222,128,.45)}
+  :root[data-theme="dark"] .cp-chip-miss{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.5)}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) .cp-chip-in{background:rgba(34,197,94,.18);color:#4ade80;border-color:rgba(74,222,128,.45)}
+    :root:not([data-theme="light"]) .cp-chip-miss{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.5)}
+  }
+  .cp-qadd-tray{margin-top:6px;padding:10px;border-radius:12px;background:var(--ghost-bg);
+    border:1px solid var(--ghost-border);display:flex;flex-direction:column;gap:8px}
+  .cp-qadd-chips{display:flex;flex-wrap:wrap;gap:6px}
+  .cp-qadd-chip{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;min-height:28px;
+    background:var(--input);color:var(--text);border:1px solid var(--ghost-border)}
+  .cp-qadd-row{display:flex;gap:6px;align-items:center}
+  .cp-qadd-row input{flex:1;min-width:0;height:36px;font-size:14px;padding:6px 10px;border-radius:9px}
+  .cp-qadd-row button{flex:0 0 auto;height:36px;font-size:13px;padding:0 12px;border-radius:9px}
+  .cp-modal{position:fixed;inset:0;z-index:80;background:rgba(2,6,23,.72);
+    display:flex;align-items:flex-end;justify-content:center}
+  @media (min-width:600px){.cp-modal{align-items:center;padding:16px}}
+  .cp-sheet{width:100%;max-width:480px;max-height:92vh;background:var(--bg);color:var(--text);
+    border:1px solid var(--border);border-radius:20px 20px 0 0;display:flex;flex-direction:column;overflow:hidden}
+  @media (min-width:600px){.cp-sheet{border-radius:20px;max-height:88vh}}
+  .cp-handle{width:38px;height:4px;border-radius:999px;background:var(--ghost-border);margin:8px auto 0}
+  .cp-mhead{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 16px 8px}
+  .cp-mhead h2{margin:0;font-size:19px;font-weight:800;color:var(--text)}
+  .cp-mbody{padding:4px 16px 14px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;-webkit-overflow-scrolling:touch}
+  .cp-ai-undo{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;
+    border-radius:11px;background:rgba(139,92,246,.14);border:1px solid rgba(139,92,246,.45);
+    font-size:12.5px;font-weight:600;color:var(--text)}
+  .cp-ai-undo button{font-size:12px;padding:5px 10px;border-radius:999px;min-height:28px;flex:0 0 auto}
+  .cp-field{display:flex;flex-direction:column;gap:6px}
+  .cp-field label{font-size:13px;font-weight:700;color:var(--muted)}
+  .cp-field input,.cp-field textarea{width:100%;box-sizing:border-box;font-size:15px;padding:10px 12px;
+    border-radius:12px;border:1px solid var(--ghost-border);background:var(--input);color:var(--text);font-family:inherit}
+  .cp-field textarea{resize:vertical;min-height:74px;line-height:1.4}
+  .cp-lbl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .cp-leg-green{font-size:12px;font-weight:700;color:#15803d}
+  :root[data-theme="dark"] .cp-leg-green{color:#4ade80}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-leg-green{color:#4ade80}}
+  .cp-leg-yellow{font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px;
+    background:#fff7e6;color:#92400e;border:1px solid rgba(234,179,8,.65)}
+  :root[data-theme="dark"] .cp-leg-yellow{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.55)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-leg-yellow{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.55)}}
+  .cp-pick-chips{display:flex;flex-wrap:wrap;gap:7px;max-height:165px;overflow-y:auto;padding:2px 0}
+  .cp-fchip{font-size:13px;font-weight:700;padding:7px 12px;border-radius:999px;min-height:34px;
+    background:var(--input);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
+  .cp-fchip.on{background:rgba(34,197,94,.16);color:#15803d;border-color:rgba(34,197,94,.65)}
+  :root[data-theme="dark"] .cp-fchip.on{background:rgba(34,197,94,.2);color:#4ade80;border-color:rgba(74,222,128,.65)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-fchip.on{background:rgba(34,197,94,.2);color:#4ade80;border-color:rgba(74,222,128,.65)}}
+  .cp-miss-row{display:flex;gap:8px;align-items:center}
+  .cp-miss-row input{flex:1;min-width:0}
+  .cp-miss-add{flex:0 0 auto;height:42px;padding:0 16px;border-radius:12px;font-size:14px;font-weight:700}
+  .cp-miss-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
+  .cp-mchip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
+    font-size:12.5px;font-weight:700;background:#fff7e6;color:#92400e;border:1px solid rgba(234,179,8,.65)}
+  :root[data-theme="dark"] .cp-mchip{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.55)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-mchip{background:rgba(234,179,8,.16);color:#facc15;border-color:rgba(234,179,8,.55)}}
+  .cp-mchip button{background:none;border:0;color:inherit;padding:0 2px;font-size:15px;line-height:1;min-height:auto}
+  .cp-ai-box{padding:11px;border-radius:14px;background:rgba(139,92,246,.1);
+    border:1.5px solid rgba(139,92,246,.5);display:flex;flex-direction:column;gap:8px}
+  .cp-ai-box-head{display:flex;align-items:center;justify-content:space-between;
+    font-size:13px;font-weight:800;color:#6d28d9}
+  :root[data-theme="dark"] .cp-ai-box-head{color:#c4b5fd}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-ai-box-head{color:#c4b5fd}}
+  .cp-ai-x{background:none;border:0;color:var(--muted);font-size:18px;padding:0 4px;line-height:1}
+  .cp-ai-input-row{display:flex;gap:7px;align-items:center}
+  .cp-ai-input-row input{flex:1;min-width:0;height:40px;font-size:14px;padding:8px 11px;border-radius:10px;
+    border:1px solid rgba(139,92,246,.45);background:var(--input);color:var(--text)}
+  .cp-ai-go{flex:0 0 auto;height:40px;padding:0 14px;border-radius:10px;font-size:13.5px;font-weight:700;
+    background:#7c3aed;color:#fff;border:0}
+  .cp-ai-status{font-size:12px;color:var(--muted);min-height:14px}
+  .cp-mfoot{display:flex;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));
+    border-top:1px solid var(--border);background:var(--bg)}
+  .cp-ai-ico-btn{width:46px;height:46px;flex:0 0 46px;border-radius:13px;padding:0;font-size:20px;
+    display:inline-flex;align-items:center;justify-content:center;
+    background:rgba(139,92,246,.12);color:#7c3aed;border:1.5px solid #8b5cf6}
+  :root[data-theme="dark"] .cp-ai-ico-btn{background:rgba(139,92,246,.18);color:#c4b5fd;border-color:#8b5cf6}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .cp-ai-ico-btn{background:rgba(139,92,246,.18);color:#c4b5fd;border-color:#8b5cf6}}
+  .cp-ai-ico-btn.on{background:#7c3aed;color:#fff;border-color:#7c3aed}
+  .cp-cancel-btn{flex:0 0 auto;height:46px;padding:0 18px;border-radius:13px;font-size:15px;font-weight:700}
+  .cp-save-btn{flex:1;height:46px;border-radius:13px;font-size:16px;font-weight:700}
+  @media (max-width:420px){
+    .cp-acts button{font-size:12px;padding:6px 9px}
+    .cp-cancel-btn{padding:0 14px;font-size:14px}
+    .cp-save-btn{font-size:15px}
+  }
   .empty-reset{margin-top:10px;font-size:14px;padding:8px 14px;border-radius:999px}
   .add-mode-seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;
     padding:4px;border-radius:14px;margin:0 0 12px;background:var(--card);border:1px solid var(--border)}
@@ -1700,7 +2123,8 @@ PAGE = """<!doctype html>
   .log-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);overflow-wrap:anywhere}
   .log-meta{color:var(--muted);font-size:11px;margin-top:2px;font-variant-numeric:tabular-nums}
   @media (prefers-reduced-motion:reduce){
-    .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray{transition:none}
+    .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray,.hand-hold{transition:none}
+    .hand-hold.entering{transform:none;opacity:1}
     #door-hud:active,#door-note:active,.shelf-item:active{transform:none}
   }
 </style></head><body>
@@ -1745,7 +2169,6 @@ PAGE = """<!doctype html>
     <button id="tab-set" onclick="show('set')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="t-label">Settings</span></button>
   </div>
   <div id="view-inv">
-  <div class="urgent-strip" id="urgent-strip"></div>
   <div id="sub-add" style="display:none">
   <div class="add-mode-seg" role="tablist" aria-label="Add item mode">
     <button type="button" id="add-mode-manual" class="on" role="tab" aria-selected="true" onclick="setAddMode('manual')">
@@ -1958,6 +2381,7 @@ PAGE = """<!doctype html>
         <div class="sp-lbl">Standard Sort</div>
         <div class="sp-pills" id="sp-sort-pills">
           <button type="button" class="sp-pill on" data-sort="expiry" onclick="setSortBy('expiry')">Expiry soonest</button>
+          <button type="button" class="sp-pill sp-cook" data-sort="cook_plan" onclick="setSortBy('cook_plan')">🍳 Cook Plan first</button>
           <button type="button" class="sp-pill" data-sort="name" onclick="setSortBy('name')">Name A–Z</button>
           <button type="button" class="sp-pill" data-sort="recent" onclick="setSortBy('recent')">Recently added</button>
         </div>
@@ -1966,8 +2390,10 @@ PAGE = """<!doctype html>
         <div class="sp-lbl">Filter</div>
         <div class="sp-pills" id="sp-filter-pills">
           <button type="button" class="sp-pill on" data-flt="all" onclick="setQuickFilter('all')">All</button>
+          <button type="button" class="sp-pill sp-cook" id="sp-plan-filter" data-plan-flt="1" onclick="togglePlanFilter()">🍳 In Cook Plan</button>
           <button type="button" class="sp-pill" data-flt="exp" onclick="setQuickFilter('exp')">Expired</button>
           <button type="button" class="sp-pill" data-flt="soon" onclick="setQuickFilter('soon')">≤ 3d</button>
+          <button type="button" class="sp-pill" data-flt="raw" onclick="setQuickFilter('raw')">🥕 Fresh</button>
           <button type="button" class="sp-pill" data-flt="cooked" onclick="setQuickFilter('cooked')">Leftovers</button>
         </div>
       </div>
@@ -1987,6 +2413,7 @@ PAGE = """<!doctype html>
       </div>
     </div>
   </div>
+  <div class="urgent-strip" id="urgent-strip"></div>
   <div id="ai-sort-banner" class="ai-active-bar">
     <span id="ai-sort-text"></span>
     <button type="button" class="ghost" onclick="clearAiSort()">Reset</button>
@@ -1995,57 +2422,80 @@ PAGE = """<!doctype html>
   </div>
   </div>
   <div id="view-cook" style="display:none">
-    <div class="card">
-      <div class="cook-sec-title">
-        <span>📋 Cook Plan</span>
-        <span id="cook-plan-meta" style="font-size:12px;font-weight:600;color:var(--muted)"></span>
+    <div class="card cook-acc" id="cook-sec-plan-card">
+      <div class="cook-acc-bar">
+        <button type="button" class="expand-head cook-acc-head" id="cook-plan-head"
+          aria-expanded="true" aria-controls="cook-plan-body" onclick="toggleCookSection('plan')">
+          <span class="cook-acc-left">
+            <span class="cook-acc-ico" aria-hidden="true">📋</span>
+            <span class="cook-acc-title">Cook Plan</span>
+            <span class="cook-count-pill" id="cook-plan-badge">0 plans</span>
+          </span>
+          <span class="chevron" aria-hidden="true">▶</span>
+        </button>
       </div>
-      <div id="cook-plan-list"></div>
+      <div id="cook-plan-body" class="cook-acc-body">
+        <div class="cp-toolbar">
+          <button type="button" class="cp-new-btn" onclick="openCookPlanModal()">+ New Plan</button>
+          <button type="button" class="cp-ai-btn" onclick="openCookPlanModal(null,true)">✦ Ask AI</button>
+          <span id="cook-plan-meta" class="cp-meta-txt"></span>
+        </div>
+        <div id="cook-plan-list"></div>
+      </div>
     </div>
-    <div class="card">
-      <div class="expand-row" style="margin-bottom:10px">
-        <div class="cook-sec-title" style="margin:0;flex:1"><span>🍳 Cook from what we have</span></div>
+    <div class="card cook-acc" id="cook-sec-ideas-card">
+      <div class="cook-acc-bar">
+        <button type="button" class="expand-head cook-acc-head" id="cook-ideas-head"
+          aria-expanded="true" aria-controls="cook-ideas-body" onclick="toggleCookSection('ideas')">
+          <span class="cook-acc-left">
+            <span class="cook-acc-ico" aria-hidden="true">🍳</span>
+            <span class="cook-acc-title">Cook from what we have</span>
+          </span>
+          <span class="chevron" aria-hidden="true">▶</span>
+        </button>
         <button type="button" class="info-btn" data-tip="cook" aria-label="Info: Cook from what we have">i</button>
       </div>
-      <div class="row">
-        <select id="cuisine" aria-label="Cuisine">
-          <option value="any">Any cuisine</option><option>Vietnamese</option>
-          <option>Chinese</option><option>Japanese</option><option>Korean</option>
-          <option>Thai</option><option>American</option><option>Italian</option>
-          <option>Mexican</option>
-        </select>
-        <select id="cook-style" aria-label="Meal style">
-          <option value="any">Any meal style</option>
-          <option value="quick">⚡ Quick (&lt;20m)</option>
-          <option value="high-protein">💪 High-Protein</option>
-          <option value="one-pan">🍳 One-Pan</option>
-          <option value="healthy">🥗 Healthy / Light</option>
-          <option value="comfort">🍲 Comfort Food</option>
-          <option value="soup">🍜 Soup / Stew</option>
-          <option value="meal-prep">🍱 Meal Prep</option>
-        </select>
+      <div id="cook-ideas-body" class="cook-acc-body">
+        <div class="row" style="margin-top:12px">
+          <select id="cuisine" aria-label="Cuisine">
+            <option value="any">Any cuisine</option><option>Vietnamese</option>
+            <option>Chinese</option><option>Japanese</option><option>Korean</option>
+            <option>Thai</option><option>American</option><option>Italian</option>
+            <option>Mexican</option>
+          </select>
+          <select id="cook-style" aria-label="Meal style">
+            <option value="any">Any meal style</option>
+            <option value="quick">⚡ Quick (&lt;20m)</option>
+            <option value="high-protein">💪 High-Protein</option>
+            <option value="one-pan">🍳 One-Pan</option>
+            <option value="healthy">🥗 Healthy / Light</option>
+            <option value="comfort">🍲 Comfort Food</option>
+            <option value="soup">🍜 Soup / Stew</option>
+            <option value="meal-prep">🍱 Meal Prep</option>
+          </select>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <select id="cook-diet" aria-label="Diet preference">
+            <option value="none">No diet restriction</option>
+            <option value="low-carb">🥑 Low-Carb / Keto</option>
+            <option value="vegetarian">🥬 Vegetarian</option>
+            <option value="pescatarian">🐟 Pescatarian</option>
+            <option value="gluten-free">🌾 Gluten-Free</option>
+            <option value="dairy-free">🥛 Dairy-Free</option>
+            <option value="low-sodium">🧂 Low-Sodium</option>
+          </select>
+          <select id="cook-mode" onchange="renderCookPick()" aria-label="Ingredients">
+            <option value="all">Use all ingredients</option>
+            <option value="select">Select ingredients…</option>
+          </select>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button type="button" onclick="cookIdeas(this)">Suggest dishes</button>
+          <button type="button" id="cook-clear-btn" class="ghost" style="display:none;flex:0 0 auto" onclick="clearCook()">Clear</button>
+        </div>
+        <div id="cook-pick" style="display:none;margin-top:8px;max-height:220px;overflow:auto"></div>
+        <div id="cook-result" style="margin-top:10px"></div>
       </div>
-      <div class="row" style="margin-top:8px">
-        <select id="cook-diet" aria-label="Diet preference">
-          <option value="none">No diet restriction</option>
-          <option value="low-carb">🥑 Low-Carb / Keto</option>
-          <option value="vegetarian">🥬 Vegetarian</option>
-          <option value="pescatarian">🐟 Pescatarian</option>
-          <option value="gluten-free">🌾 Gluten-Free</option>
-          <option value="dairy-free">🥛 Dairy-Free</option>
-          <option value="low-sodium">🧂 Low-Sodium</option>
-        </select>
-        <select id="cook-mode" onchange="renderCookPick()" aria-label="Ingredients">
-          <option value="all">Use all ingredients</option>
-          <option value="select">Select ingredients…</option>
-        </select>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <button type="button" onclick="cookIdeas(this)">Suggest dishes</button>
-        <button type="button" id="cook-clear-btn" class="ghost" style="display:none;flex:0 0 auto" onclick="clearCook()">Clear</button>
-      </div>
-      <div id="cook-pick" style="display:none;margin-top:8px;max-height:220px;overflow:auto"></div>
-      <div id="cook-result" style="margin-top:10px"></div>
     </div>
   </div>
   <div id="view-shop" style="display:none">
@@ -2233,11 +2683,74 @@ PAGE = """<!doctype html>
     <p style="color:var(--muted);font-size:12px;text-align:center;margin:0">Fridge Tracker v__VERSION__ · updated __UPDATED__</p>
   </div>
 </main>
+<div id="cp-modal" class="cp-modal" role="dialog" aria-modal="true" aria-labelledby="cp-modal-title" style="display:none" onclick="if(event.target===this)closeCookPlanModal()">
+  <div class="cp-sheet" onclick="event.stopPropagation()">
+    <div class="cp-handle" aria-hidden="true"></div>
+    <div class="cp-mhead">
+      <h2 id="cp-modal-title">New Cook Plan</h2>
+      <button type="button" class="st-close" onclick="closeCookPlanModal()" aria-label="Close">×</button>
+    </div>
+    <div class="cp-mbody">
+      <div id="cp-ai-undo" class="cp-ai-undo" style="display:none">
+        <span id="cp-ai-undo-msg">✦ Filled by AI — review before saving</span>
+        <button type="button" class="ghost" onclick="undoCookPlanAiFill()">Undo AI fill</button>
+      </div>
+      <div class="cp-field">
+        <label for="cp-title">Dish name *</label>
+        <input id="cp-title" type="text" maxlength="120" placeholder="e.g., Garlic Butter Salmon" autocomplete="off">
+      </div>
+      <div class="cp-field">
+        <label for="cp-date">Target date (optional)</label>
+        <input id="cp-date" type="date">
+      </div>
+      <div class="cp-field">
+        <div class="cp-lbl-row">
+          <label>Add from fridge</label>
+          <span class="cp-leg-green">Green = in fridge</span>
+        </div>
+        <div id="cp-fridge-chips" class="cp-pick-chips"></div>
+      </div>
+      <div class="cp-field">
+        <div class="cp-lbl-row">
+          <label for="cp-miss-input">Other / Missing ingredients</label>
+          <span class="cp-leg-yellow">Yellow = not in fridge</span>
+        </div>
+        <div class="cp-miss-row">
+          <input id="cp-miss-input" type="text" maxlength="120" placeholder="e.g., garlic, soy sauce..." autocomplete="off"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();addCookPlanManualIng();}">
+          <button type="button" class="ghost cp-miss-add" onclick="addCookPlanManualIng()">Add</button>
+        </div>
+        <div id="cp-miss-chips" class="cp-miss-chips"></div>
+      </div>
+      <div class="cp-field">
+        <label for="cp-steps">Notes / Steps (optional)</label>
+        <textarea id="cp-steps" rows="3" maxlength="800" placeholder="Quick cooking notes..."></textarea>
+      </div>
+      <div id="cp-ai-box" class="cp-ai-box" style="display:none">
+        <div class="cp-ai-box-head">
+          <span>✦ AI Dish Assistant</span>
+          <button type="button" class="cp-ai-x" onclick="toggleCookPlanAiBox(false)" aria-label="Hide AI assistant">×</button>
+        </div>
+        <div class="cp-ai-input-row">
+          <input id="cp-ai-prompt" type="text" maxlength="400" placeholder="e.g., Garlic salmon bowl with spinach, or make it spicy..."
+            autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();runCookPlanAiAssist();}">
+          <button type="button" id="cp-ai-go" class="cp-ai-go" onclick="runCookPlanAiAssist()">Fill</button>
+        </div>
+        <div id="cp-ai-status" class="cp-ai-status"></div>
+      </div>
+    </div>
+    <div class="cp-mfoot">
+      <button type="button" id="cp-ai-toggle" class="cp-ai-ico-btn" onclick="toggleCookPlanAiBox()" aria-label="AI Dish Assistant" title="Ask AI to create or revise this dish" aria-expanded="false">✦</button>
+      <button type="button" class="ghost cp-cancel-btn" onclick="closeCookPlanModal()">Cancel</button>
+      <button type="button" id="cp-save-btn" class="cp-save-btn" onclick="saveCookPlanModal()">Save Plan</button>
+    </div>
+  </div>
+</div>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
 <div id="info-tip" role="tooltip" aria-live="polite"><div class="it-body"><div class="it-title" id="info-tip-title"></div><div class="it-text" id="info-tip-text"></div></div><button type="button" class="it-close" onclick="hideInfo()" aria-label="Close">✕</button></div>
 <script>
 let items=[], presets=[], frequent=[], shopping=[], staples=[], cookPlan=[], lastRecipes=[], editingId=null, editingInlineId=null, addMode='manual', buyingShopId=null;
-let sortBy='expiry', quickFilter='all', zoneFilter='', aiSortIds=null, aiSortPrompt='', aiSortReason='';
+let sortBy='expiry', quickFilter='all', planFilter=false, zoneFilter='', aiSortIds=null, aiSortPrompt='', aiSortReason='';
 const TIPS={
   scan:['🔍 Scan item','Opens your camera. Take a clear photo of the front label or best-by date — AI reads the name, quantity, unit, and expiry, and uses it as the item’s icon.'],
   photo:['🖼️ From photo','Pick an existing photo from your library — AI reads the label or expiry date and uses the photo as the item’s icon.'],
@@ -2299,6 +2812,7 @@ document.addEventListener('pointerout',e=>{
 });
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
+    closeCookPlanModal();
     if(infoKey) hideInfo();
     closeSearchSuggest();
     closeSortMenu();
@@ -2343,7 +2857,7 @@ function show(v){
   document.getElementById('sub-add').style.display=v==='add'?'':'none';
   document.getElementById('sub-items').style.display=v==='add'?'none':'';
   document.getElementById('urgent-strip').style.display=v==='add'?'none':'';
-  if(v==='cook'){ renderCookPlan(); renderCookPick(); }
+  if(v==='cook'){ syncCookSections(); renderCookPlan(); renderCookPick(); }
   window.scrollTo(0, 0);
   document.documentElement.scrollTop = 0;
   document.body.scrollTop = 0;
@@ -2562,7 +3076,7 @@ async function delPreset(id){
 }
 async function loadShop(){
   const r=await fetch('/api/shopping'); if(r.status===401){location.reload();return;}
-  shopping=await r.json(); renderShop();
+  shopping=await r.json(); renderShop(); render();
 }
 function renderShop(){
   document.getElementById('shopcount').textContent=shopping.length;
@@ -2592,11 +3106,25 @@ async function addShop(){
   document.getElementById('shop-name').value=''; document.getElementById('shop-qty').value='1';
   loadShop();
 }
+function findShoppingItem(i){
+  const key=String((i&&i.name)||'').trim().toLowerCase();
+  if(!key) return null;
+  return shopping.find(s=>String(s.name||'').trim().toLowerCase()===key)||null;
+}
+function isInShopping(i){ return Boolean(findShoppingItem(i)); }
 async function need(id){
   const i=items.find(x=>x.id===id); if(!i) return;
+  const existing=findShoppingItem(i);
+  if(existing){
+    await fetch('/api/shopping/'+existing.id,{method:'DELETE'});
+    await loadShop();
+    showToast('Removed '+i.name+' from shopping list');
+    return;
+  }
   await fetch('/api/shopping',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:i.name,qty:1,unit:i.unit})});
-  loadShop(); showToast('🛒 Added '+i.name+' to shopping list');
+  await loadShop();
+  showToast('🛒 Added '+i.name+' to shopping list');
 }
 function bought(id){
   buyingShopId=(buyingShopId===id?null:id);
@@ -2975,7 +3503,7 @@ async function loadAll(){
   items=d.items; presets=d.presets; frequent=d.frequent||[]; shopping=d.shopping; staples=d.staples||[]; cookPlan=d.cook_plan||[]; renderStaples();
   document.getElementById('last-updated').textContent='Synced '+
     new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
-  render(); renderPresets(); renderShop(); renderCookPlan(); applySettings(d.settings); maybeOpenDoors();
+  render(); renderPresets(); renderShop(); syncCookSections(); renderCookPlan(); applySettings(d.settings); maybeOpenDoors();
 }
 function applySettings(st){
   if(st.accent){document.documentElement.style.setProperty('--accent',st.accent);try{localStorage.setItem('fridge-accent',st.accent);}catch(e){}}
@@ -3204,6 +3732,28 @@ function closeSortMenu(){
   if(pop) pop.classList.remove('open');
   if(btn) btn.setAttribute('aria-expanded','false');
 }
+function isInCookPlan(i){
+  if(!i) return false;
+  if(Number(i.planned_qty||0)>0) return true;
+  return cookPlan.some(cp=>cp.item_id===i.id || (Array.isArray(cp.fridge_item_ids)&&cp.fridge_item_ids.includes(i.id)));
+}
+function sortInventoryItems(list){
+  if(aiSortIds&&aiSortIds.length){
+    const rank=new Map(aiSortIds.map((id,idx)=>[id,idx]));
+    return [...list].sort((a,b)=>(rank.has(a.id)?rank.get(a.id):99999)-(rank.has(b.id)?rank.get(b.id):99999));
+  }
+  if(sortBy==='cook_plan'){
+    return [...list].sort((a,b)=>{
+      const pa=isInCookPlan(a)?1:0, pb=isInCookPlan(b)?1:0;
+      if(pa!==pb) return pb-pa;
+      const ex=(a.expiry||'9999').localeCompare(b.expiry||'9999');
+      return ex!==0?ex:a.name.localeCompare(b.name);
+    });
+  }
+  if(sortBy==='name') return [...list].sort((a,b)=>a.name.localeCompare(b.name));
+  if(sortBy==='recent') return [...list].sort((a,b)=>b.id-a.id);
+  return [...list].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999')||a.name.localeCompare(b.name));
+}
 function setSortBy(v){
   sortBy=v;
   aiSortIds=null; aiSortPrompt=''; aiSortReason='';
@@ -3213,6 +3763,12 @@ function setSortBy(v){
 function setQuickFilter(v){
   quickFilter=v;
   urgentFilter=(v==='exp'||v==='soon')?v:'';
+  if(v==='all') planFilter=false;
+  playDoorSound('tap');
+  render();
+}
+function togglePlanFilter(){
+  planFilter=!planFilter;
   playDoorSound('tap');
   render();
 }
@@ -3224,12 +3780,17 @@ function setZoneFilter(v){
 function syncFilterUI(shownCount){
   document.querySelectorAll('#sp-sort-pills .sp-pill').forEach(b=>b.classList.toggle('on',!aiSortIds && b.dataset.sort===sortBy));
   const effFlt=urgentFilter||quickFilter;
-  document.querySelectorAll('#sp-filter-pills .sp-pill').forEach(b=>b.classList.toggle('on',b.dataset.flt===effFlt));
+  document.querySelectorAll('#sp-filter-pills .sp-pill[data-flt]').forEach(b=>{
+    const isAll=(b.dataset.flt==='all');
+    b.classList.toggle('on',isAll?(effFlt==='all'&&!planFilter):(b.dataset.flt===effFlt));
+  });
+  const pf=document.getElementById('sp-plan-filter');
+  if(pf) pf.classList.toggle('on',Boolean(planFilter));
   document.querySelectorAll('#sp-zone-pills .sp-pill').forEach(b=>b.classList.toggle('on',b.dataset.zone===zoneFilter));
   const cnt=document.getElementById('sp-count');
   if(cnt) cnt.innerHTML=`Showing <strong>${shownCount}</strong> of ${items.length}`;
   const sb=document.getElementById('sort-menu-btn');
-  if(sb) sb.classList.toggle('on',Boolean(aiSortIds||sortBy!=='expiry'||effFlt!=='all'||zoneFilter));
+  if(sb) sb.classList.toggle('on',Boolean(aiSortIds||sortBy!=='expiry'||effFlt!=='all'||planFilter||zoneFilter));
   const bar=document.getElementById('ai-sort-banner');
   const txt=document.getElementById('ai-sort-text');
   if(bar&&txt){
@@ -3272,7 +3833,7 @@ function clearAiSort(){
 }
 function resetFilters(){
   const s=document.getElementById('search'); if(s) s.value='';
-  sortBy='expiry'; quickFilter='all'; zoneFilter=''; urgentFilter='';
+  sortBy='expiry'; quickFilter='all'; planFilter=false; zoneFilter=''; urgentFilter='';
   aiSortIds=null; aiSortPrompt=''; aiSortReason='';
   const inp=document.getElementById('ai-sort-input'); if(inp) inp.value='';
   syncSearchClear();
@@ -3386,11 +3947,15 @@ const NOTE_ICO='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stro
 function planNoteHtml(i,extraCls){
   const total=Math.max(0,Number(i.qty)||0);
   const p=Math.min(total,Math.max(0,Number(i.planned_qty)||0));
-  if(p<=0) return '';
+  const linked=cookPlan.filter(cp=>(cp.item_id===i.id||(Array.isArray(cp.fridge_item_ids)&&cp.fridge_item_ids.includes(i.id))) && !(cp.item_id===i.id && cp.title===i.name));
+  if(p<=0 && !linked.length) return '';
   const uLabel=i.unit?' '+esc(pluralUnit(p,i.unit)):'';
+  const lines=[];
+  if(p>0) lines.push(`<strong class="qty-plan-num">${fmtNum(p)}${uLabel}</strong> reserved for cooking.`);
+  if(linked.length) lines.push(`In: <strong>${linked.map(cp=>esc(cp.title)).slice(0,3).join(', ')}</strong>`);
   return `<span class="plan-note-wrap${extraCls?' '+extraCls:''}" onclick="event.stopPropagation()">`+
     `<button type="button" class="plan-note-btn" onclick="togglePlanNote(event,this)" aria-label="Added to Cook Plan note" title="Added to Cook Plan">${NOTE_ICO}</button>`+
-    `<span class="plan-note-pop" role="tooltip">📝 <strong>Added to Cook Plan</strong><br><strong class="qty-plan-num">${fmtNum(p)}${uLabel}</strong> reserved for cooking.</span></span>`;
+    `<span class="plan-note-pop" role="tooltip">📝 <strong>Added to Cook Plan</strong><br>${lines.join('<br>')}</span></span>`;
 }
 const INLINE_UNITS=['','Pcs','pack','bag','box','bottle','can','jar','carton','tray','tub','loaf','bunch','dozen','lb','oz','kg','g','ml','L','gallon'];
 function setInlineExpiry(id,days){
@@ -3473,12 +4038,23 @@ async function confirmAddToPlan(id,clearOnly){
   if(clearOnly) showToast('Removed from Cook Plan');
   else showToast('🍳 Added '+fmtNum(qty)+(d.unit?' '+d.unit:'')+' to Cook Plan');
 }
+let handJustSelected=false;
 function selectShelfItem(id){
-  if(selectedShelfId===id){ selectedShelfId=null; editingInlineId=null; }
-  else { selectedShelfId=id; if(editingInlineId!==id) editingInlineId=null; }
+  if(selectedShelfId===id){ selectedShelfId=null; editingInlineId=null; handJustSelected=false; }
+  else { selectedShelfId=id; handJustSelected=true; if(editingInlineId!==id) editingInlineId=null; }
   playDoorSound('tap');
   haptic(6);
   render();
+  if(handJustSelected){
+    handJustSelected=false;
+    const hh=document.querySelector('.hand-hold.entering');
+    if(hh){
+      requestAnimationFrame(()=>{
+        hh.classList.remove('entering');
+        try{ hh.scrollIntoView({block:'nearest',behavior:'smooth'}); }catch(e){}
+      });
+    }
+  }
 }
 async function moveZone(id,loc){
   const r=await fetch('/api/items/'+id,{method:'PATCH',
@@ -3527,6 +4103,7 @@ function render(){
   document.getElementById('itemcount').textContent=items.length;
   document.getElementById('shopcount').textContent=shopping.length;
   const cc=document.getElementById('cookcount'); if(cc) cc.textContent=cookPlan.length;
+  document.body.classList.toggle('has-sel', Boolean(selectedShelfId && editingInlineId!==selectedShelfId));
   updateDoorHud();
   syncInvViewBtns();
   const q=document.getElementById('search').value.trim().toLowerCase();
@@ -3540,23 +4117,23 @@ function render(){
   });
   if(effFlt==='exp') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n<=0;});
   else if(effFlt==='soon') shown=shown.filter(i=>{const n=daysLeft(i.expiry);return n!==null&&n>0&&n<=3;});
+  else if(effFlt==='raw') shown=shown.filter(i=>i.kind!=='cooked');
   else if(effFlt==='cooked') shown=shown.filter(i=>i.kind==='cooked');
+  if(planFilter) shown=shown.filter(isInCookPlan);
   if(zoneFilter) shown=shown.filter(i=>i.location===zoneFilter);
-  if(aiSortIds&&aiSortIds.length){
-    const rank=new Map(aiSortIds.map((id,idx)=>[id,idx]));
-    shown=[...shown].sort((a,b)=>(rank.has(a.id)?rank.get(a.id):99999)-(rank.has(b.id)?rank.get(b.id):99999));
-  } else if(sortBy==='name') shown=[...shown].sort((a,b)=>a.name.localeCompare(b.name));
-  else if(sortBy==='recent') shown=[...shown].sort((a,b)=>b.id-a.id);
-  else shown=[...shown].sort((a,b)=>(a.expiry||'9999').localeCompare(b.expiry||'9999'));
+  shown=sortInventoryItems(shown);
   syncFilterUI(shown.length);
   const el=document.getElementById('list');
   const locIcon={Freezer:'❄️',Fridge:'🧊',Crisper:'🥬',Door:'🚪'};
   const zoneTag={Freezer:(tempUnit==='C'?'-18°C · Frozen':'0°F · Frozen'),Fridge:(tempUnit==='C'?'3°C · Shelves':'38°F · Shelves'),Crisper:'Produce Drawer',Door:'Door Bins'};
   if(!shown.length){
     el.className='card';
-    const hasFilter=Boolean(q||zoneFilter||effFlt!=='all'||aiSortIds);
+    const hasFilter=Boolean(q||zoneFilter||effFlt!=='all'||planFilter||aiSortIds);
+    const emptyMsg=planFilter
+      ? (q||zoneFilter||effFlt!=='all'?'No Cook Plan items match your current filter.':'No items are in your Cook Plan yet.')
+      : 'No items match your current filter.';
     el.innerHTML=hasFilter
-      ? '<div class="empty">No items match your current filter.<br><button type="button" class="ghost empty-reset" onclick="resetFilters()">Reset filters</button></div>'
+      ? `<div class="empty">${emptyMsg}<br><button type="button" class="ghost empty-reset" onclick="resetFilters()">Clear filter</button></div>`
       : '<div class="empty">Your fridge is empty. Tap Add to stock your first shelf.</div>';
     return;
   }
@@ -3632,67 +4209,67 @@ function render(){
       </div>
     </div>`;
   };
-  const trayHtml=(i,showThumb)=>{
+  const renderItemDetail=i=>{
     if(editingInlineId===i.id) return inlineEditHtml(i);
     const addedTxt=i.added?formatExactDate(i.added):'Unknown';
     const total=Math.max(0,Number(i.qty)||0);
     const p=Math.min(total,Math.max(0,Number(i.planned_qty)||0));
     const rem=Math.max(0,Math.round((total-p)*1000)/1000);
     const defAdd=rem>0?fmtNum(Math.min(1,rem)):fmtNum(Math.min(1,total));
+    const inShop=isInShopping(i);
     const moveOpts=FRIDGE_LOCS.filter(z=>z!==i.location).map(z=>
       `<button type="button" class="st-move-opt" onclick="event.stopPropagation();moveZone(${i.id},'${z}')">${locIcon[z]} ${z}</button>`
     ).join('');
-    return `<div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
-      <div class="st-head">
-        <div class="st-head-main">
-          ${showThumb?`<div class="ld-thumb">${itemIcon(i)}</div>`:''}
-          <div class="st-title-col">
-            <div class="st-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
-            <div class="st-exp">${detailExpiryHtml(i.expiry)}<span class="st-added-wrap"><button type="button" class="st-added-btn" onclick="toggleAddedPop(event,this)" aria-label="Show date added">📅 <span>Date added</span></button><div class="st-added-pop" role="tooltip">Added: <strong>${esc(addedTxt)}</strong></div></span>${planNoteHtml(i,'left-pop')}</div>
-          </div>
-        </div>
-        <div class="st-head-btns">
-          <button type="button" class="st-ico-btn" onclick="startInlineEdit(${i.id})" aria-label="Edit item" title="Edit">${editSvg}</button>
-          <button type="button" class="st-close" onclick="selectShelfItem(${i.id})" aria-label="Close item details" title="Close">×</button>
-        </div>
-      </div>
-      <div class="st-mid-row">
-        <div class="st-stepper">
-          <button type="button" onclick="bump(${i.id},-1)" aria-label="Decrease quantity">−</button>
-          <div class="qty">${itemQtyHtml(i)}</div>
-          <button type="button" onclick="bump(${i.id},1)" aria-label="Increase quantity">+</button>
-        </div>
-        <div class="st-mid-right">
-          <div class="st-plan-wrap">
-            <button type="button" class="st-plan-btn${p>0?' planned':''}" onclick="togglePlanPop(event,this)" aria-label="Add to Cook Plan" title="Add to Cook Plan">🍳 Cook Plan</button>
-            <div class="st-plan-pop" onclick="event.stopPropagation()">
-              <div class="st-plan-pop-lbl">${rem>0?`Add to Cook Plan (max ${fmtNum(rem)}${i.unit?' '+esc(i.unit):''})`:'All quantity is in Cook Plan'}</div>
-              ${rem>0?`<div class="st-plan-pop-row"><input id="plan-qty-${i.id}" type="number" inputmode="decimal" min="0.1" max="${fmtNum(rem)}" step="any" value="${defAdd}" aria-label="Quantity to add to Cook Plan" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}"><span class="st-plan-pop-unit">${esc(i.unit||'qty')}</span></div>`:''}
-              <div class="st-plan-pop-acts">
-                ${p>0?`<button type="button" class="ghost" onclick="confirmAddToPlan(${i.id},true)">Clear</button>`:''}
-                <button type="button" class="ghost" onclick="this.closest('.st-plan-wrap').classList.remove('open')">Cancel</button>
-                ${rem>0?`<button type="button" onclick="confirmAddToPlan(${i.id},false)">Confirm</button>`:''}
-              </div>
+    const isExp=daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0;
+    return `<div class="hand-hold${handJustSelected?' entering':''}" onclick="event.stopPropagation()"><div class="hand-card-box"><div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
+      <div class="st-top">
+        <div class="st-hero-ico">${itemIcon(i)}</div>
+        <div class="st-right-col">
+          <div class="st-head">
+            <div class="st-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">leftover</span>':''}</div>
+            <div class="st-head-btns">
+              <button type="button" class="st-ico-btn" onclick="startInlineEdit(${i.id})" aria-label="Edit item" title="Edit">${editSvg}</button>
+              <button type="button" class="st-close" onclick="selectShelfItem(${i.id})" aria-label="Close item details" title="Close">×</button>
             </div>
           </div>
-          <div class="st-move-wrap">
-            <button type="button" class="st-move-trigger" onclick="toggleMoveMenu(event,this)" aria-label="Move to another compartment">⇄ Move ▾</button>
-            <div class="st-move-menu" role="menu">${moveOpts}</div>
+          <div class="st-exp">${detailExpiryHtml(i.expiry)}<span class="st-added-wrap"><button type="button" class="st-added-btn" onclick="toggleAddedPop(event,this)" aria-label="Show date added">📅 <span>Date added</span></button><div class="st-added-pop" role="tooltip">Added: <strong>${esc(addedTxt)}</strong></div></span>${planNoteHtml(i,'left-pop')}</div>
+          <div class="st-mid-row">
+            <div class="st-stepper">
+              <button type="button" onclick="bump(${i.id},-1)" aria-label="Decrease quantity">−</button>
+              <div class="qty">${itemQtyHtml(i)}</div>
+              <button type="button" onclick="bump(${i.id},1)" aria-label="Increase quantity">+</button>
+            </div>
+            <div class="st-plan-wrap">
+              <button type="button" class="st-plan-btn${isInCookPlan(i)?' planned':''}" onclick="togglePlanPop(event,this)" aria-label="Add to Cook Plan" title="Add to Cook Plan">🍳 Cook Plan</button>
+              <div class="st-plan-pop" onclick="event.stopPropagation()">
+                <div class="st-plan-pop-lbl">${rem>0?`Add to Cook Plan (max ${fmtNum(rem)}${i.unit?' '+esc(i.unit):''})`:'All quantity is in Cook Plan'}</div>
+                ${rem>0?`<div class="st-plan-pop-row"><input id="plan-qty-${i.id}" type="number" inputmode="decimal" min="0.1" max="${fmtNum(rem)}" step="any" value="${defAdd}" aria-label="Quantity to add to Cook Plan" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}"><span class="st-plan-pop-unit">${esc(i.unit||'qty')}</span></div>`:''}
+                <div class="st-plan-pop-acts">
+                  ${p>0?`<button type="button" class="ghost" onclick="confirmAddToPlan(${i.id},true)">Clear</button>`:''}
+                  <button type="button" class="ghost" onclick="this.closest('.st-plan-wrap').classList.remove('open')">Cancel</button>
+                  ${rem>0?`<button type="button" onclick="confirmAddToPlan(${i.id},false)">Confirm</button>`:''}
+                </div>
+              </div>
+            </div>
+            <div class="st-move-wrap">
+              <button type="button" class="st-move-trigger" onclick="toggleMoveMenu(event,this)" aria-label="Move to another compartment">⇄ Move ▾</button>
+              <div class="st-move-menu" role="menu">${moveOpts}</div>
+            </div>
           </div>
         </div>
       </div>
       <div class="st-div"></div>
-      <div class="st-acts">
-        <button type="button" class="st-shop-btn" onclick="need(${i.id})">🛒 Add to shopping list</button>
+      <div class="st-acts${isExp?' has-toss':''}">
+        <button type="button" class="st-shop-btn${inShop?' added':''}" onclick="need(${i.id})">${inShop?'✓ In shopping list':'🛒 Add to shopping list'}</button>
+        ${isExp?`<button type="button" class="st-toss-btn" onclick="tossExpired(${i.id})">Toss expired</button>`:''}
         <button type="button" class="danger st-used-btn" onclick="used(${i.id})">✓ Used up</button>
-        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button type="button" class="st-toss-btn" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
       </div>
-    </div>`;
+    </div><img class="hand-grip-img" src="/hand-grip.png" alt="" aria-hidden="true" decoding="async"></div></div>`;
   };
   const tileHtml=i=>{
-    const p=Math.min(Math.max(0,Number(i.qty)||0),Math.max(0,Number(i.planned_qty)||0));
-    return `<div data-item-id="${i.id}" class="shelf-item${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
-      ${p>0?`<span class="si-plan-note">${planNoteHtml(i,'left-pop')}</span>`:''}
+    const inP=isInCookPlan(i);
+    return `<div data-item-id="${i.id}" class="shelf-item${inP?' in-plan':''}${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+      ${inP?`<span class="si-plan-note">${planNoteHtml(i,'left-pop')}</span>`:''}
       ${i.kind==='cooked'?'<span class="si-cooked" title="Cooked leftover" aria-label="Cooked leftover">🍲</span>':''}
       ${itemIcon(i)}
       <div class="si-name">${esc(i.name)}</div>
@@ -3701,11 +4278,12 @@ function render(){
     </div>`;
   };
   const listRowHtml=i=>{
-    if(selectedShelfId===i.id) return `<div class="list-detail-card">${trayHtml(i,true)}</div>`;
-    return `<div data-item-id="${i.id}" class="list-row${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
+    if(selectedShelfId===i.id) return `<div class="detail-full">${renderItemDetail(i)}</div>`;
+    const inP=isInCookPlan(i);
+    return `<div data-item-id="${i.id}" class="list-row${inP?' in-plan':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
       ${itemIcon(i)}
       <div class="lr-grow">
-        <div class="lr-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+        <div class="lr-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">leftover</span>':''}</div>
         <div>${detailExpiryHtml(i.expiry)}</div>
       </div>
       <div class="lr-qty-col" onclick="event.stopPropagation()">
@@ -3730,12 +4308,13 @@ function render(){
       if(invView==='fridge'){
         const gridRows=selItem?rows.filter(x=>x.id!==selItem.id):rows;
         if(selItem){
-          bodyHtml+=`<div class="shelf-block spotlight-block"><div class="shelf-spotlight">${tileHtml(selItem)}${trayHtml(selItem,false)}</div>`+
+          bodyHtml+=`<div class="shelf-block detail-block"><div class="detail-full">${renderItemDetail(selItem)}</div>`+
             `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
         }
+        const gridCls=gridRows.length===2?'shelf-grid cols-2':'shelf-grid';
         for(let idx=0;idx<gridRows.length;idx+=3){
           const chunk=gridRows.slice(idx,idx+3);
-          bodyHtml+=`<div class="shelf-block"><div class="shelf-grid">${chunk.map(tileHtml).join('')}</div>`+
+          bodyHtml+=`<div class="shelf-block"><div class="${gridCls}">${chunk.map(tileHtml).join('')}</div>`+
             `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
         }
       } else {
@@ -4313,58 +4892,425 @@ const STYLE_NAMES={quick:'⚡ Quick', 'high-protein':'💪 High-Protein', 'one-p
   healthy:'🥗 Healthy', comfort:'🍲 Comfort', soup:'🍜 Soup/Stew', 'meal-prep':'🍱 Meal Prep'};
 const DIET_NAMES={'low-carb':'🥑 Low-Carb', vegetarian:'🥬 Vegetarian', pescatarian:'🐟 Pescatarian',
   'gluten-free':'🌾 Gluten-Free', 'dairy-free':'🥛 Dairy-Free', 'low-sodium':'🧂 Low-Sodium'};
+const CP_PREP_WORDS=new Set([
+  'fresh','organic','raw','frozen','cooked','baby','chopped','diced','sliced','minced',
+  'grated','shredded','crushed','peeled','whole','large','medium','small','extra',
+  'boneless','skinless','lean','plain','unsalted','salted','fillet','fillets','clove',
+  'cloves','leaf','leaves','stalk','stalks','head','heads','sprig','sprigs','ripe',
+  'unsweetened','natural','free','range','cage','wild','caught','some','more','little',
+  'bit','of','the','a','an'
+]);
+const CP_LEAD_RE=/^(?:a\\s+|an\\s+|some\\s+|pinch\\s+of\\s+|dash\\s+of\\s+|splash\\s+of\\s+|\\d+(?:[./]\\d+)?\\s*(?:tsp|tbsp|teaspoons?|tablespoons?|cups?|oz|g|kg|lb|lbs|ml|l|pcs?|pieces?|packs?|bags?|boxes?|cans?|jars?|tubs?|bottles?|cartons?|bunches?|slices?|cloves?)?\\s*(?:of\\s+)?)+/i;
+function cpSingular(w){
+  if(w.length>4&&w.endsWith('ies')) return w.slice(0,-3)+'y';
+  if(w.length>4&&(w.endsWith('oes')||w.endsWith('ches')||w.endsWith('shes')||w.endsWith('xes'))) return w.slice(0,-2);
+  if(w.length>3&&w.endsWith('s')&&!w.endsWith('ss')&&!w.endsWith('us')&&!w.endsWith('is')) return w.slice(0,-1);
+  return w;
+}
+function cpIngTokens(txt){
+  let s=String(txt||'').normalize('NFC').trim().toLowerCase().replace(/\\([^)]*\\)/g,'');
+  s=s.replace(CP_LEAD_RE,'');
+  const raw=(s.match(/[\\p{L}\\p{N}]{2,}/gu)||[]).map(cpSingular);
+  const core=raw.filter(w=>!CP_PREP_WORDS.has(w));
+  return new Set(core.length?core:raw);
+}
+function cpIsSubset(a,b){
+  if(!a.size||a.size>b.size) return false;
+  for(const x of a) if(!b.has(x)) return false;
+  return true;
+}
+function matchFridgeItemClient(ingText){
+  const ingToks=cpIngTokens(ingText);
+  if(!ingToks.size) return null;
+  let best=null, bestScore=-1, bestIdx=999999;
+  items.forEach((it,idx)=>{
+    const itemToks=cpIngTokens(it.name);
+    if(!itemToks.size) return;
+    let score=-1;
+    if(ingToks.size===itemToks.size && cpIsSubset(ingToks,itemToks)) score=100;
+    else if(cpIsSubset(ingToks,itemToks)) score=75-Math.min(15,itemToks.size-ingToks.size);
+    else if(itemToks.size>=2 && cpIsSubset(itemToks,ingToks)) score=62-Math.min(10,ingToks.size-itemToks.size);
+    if(score<0) return;
+    if(it.kind!=='cooked') score+=4;
+    if(score>bestScore || (score===bestScore && idx<bestIdx)){ best=it; bestScore=score; bestIdx=idx; }
+  });
+  return best;
+}
+function syncCookSections(){
+  for(const [k,hid,bid] of [['plan','cook-plan-head','cook-plan-body'],['ideas','cook-ideas-head','cook-ideas-body']]){
+    const h=document.getElementById(hid), b=document.getElementById(bid);
+    if(!h||!b) continue;
+    let open=true;
+    try{ const v=localStorage.getItem('cook-sec-'+k); if(v==='0') open=false; }catch(e){}
+    h.setAttribute('aria-expanded',String(open));
+    b.style.display=open?'':'none';
+  }
+}
+function toggleCookSection(which,forceOpen){
+  const hid=which==='plan'?'cook-plan-head':'cook-ideas-head';
+  const bid=which==='plan'?'cook-plan-body':'cook-ideas-body';
+  const h=document.getElementById(hid), b=document.getElementById(bid);
+  if(!h||!b) return;
+  const open=(forceOpen!==undefined)?Boolean(forceOpen):(b.style.display==='none');
+  h.setAttribute('aria-expanded',String(open));
+  b.style.display=open?'':'none';
+  try{ localStorage.setItem('cook-sec-'+which, open?'1':'0'); }catch(e){}
+  playDoorSound('tap');
+}
+let cpModalEditId=null, cpModalFridgeIds=[], cpModalMissing=[], cpAiPrevSnapshot=null, openQuickAddDishId=null;
 async function loadCookPlan(){
   const r=await fetch('/api/cook-plan');
   if(r.status===401){ location.reload(); return; }
   cookPlan=await r.json().catch(()=>[]);
   renderCookPlan();
+  render();
 }
 function renderCookPlan(){
   const cc=document.getElementById('cookcount'); if(cc) cc.textContent=cookPlan.length;
+  const badge=document.getElementById('cook-plan-badge');
+  if(badge) badge.textContent=cookPlan.length===1?'1 plan':(cookPlan.length+' plans');
   const meta=document.getElementById('cook-plan-meta');
   if(meta){
     const pr=cookPlan.filter(x=>x.priority).length;
-    meta.textContent=cookPlan.length?(cookPlan.length+' saved'+(pr?' · 👍 '+pr+' priority':'')):'';
+    meta.textContent=pr?('👍 '+pr+' priority'):'';
   }
   const el=document.getElementById('cook-plan-list'); if(!el) return;
   if(!cookPlan.length){
-    el.innerHTML='<div class="empty" style="padding:14px 6px">No saved dishes yet. Generate ideas below and tap <strong>+ Save to Cook Plan</strong>.</div>';
+    el.innerHTML='<div class="cp-empty"><div>No meal plans yet. Create a plan from your fridge or tap <strong>✦ Ask AI</strong> to draft one.</div>'+
+      '<button type="button" onclick="openCookPlanModal()">+ New Plan</button></div>';
     return;
   }
+  const itemById=new Map(items.map(it=>[it.id,it]));
   el.innerHTML=cookPlan.map(x=>{
     const tags=[];
     if(x.cuisine&&x.cuisine!=='any') tags.push(x.cuisine);
     if(x.meal_style&&STYLE_NAMES[x.meal_style]) tags.push(STYLE_NAMES[x.meal_style]);
     if(x.diet&&DIET_NAMES[x.diet]) tags.push(DIET_NAMES[x.diet]);
-    return `<div class="cp-card${x.priority?' prio':''}">
+    const linkedIds=Array.isArray(x.fridge_item_ids)?[...x.fridge_item_ids]:[];
+    if(x.item_id && !linkedIds.includes(x.item_id)) linkedIds.unshift(x.item_id);
+    const chips=[];
+    const shownLow=new Set();
+    for(const fid of linkedIds){
+      const it=itemById.get(fid);
+      if(it){
+        const qtySuffix=(x.item_id===fid && x.planned_qty>0)?(' ('+fmtNum(x.planned_qty)+(it.unit?' '+it.unit:'')+')'):'';
+        chips.push(`<span class="cp-chip cp-chip-in">✓ ${esc(it.name+qtySuffix)}</span>`);
+        shownLow.add(it.name.toLowerCase());
+      }
+    }
+    for(const u of (x.uses||[])){
+      const low=String(u||'').toLowerCase();
+      if(!low || shownLow.has(low)) continue;
+      const hit=matchFridgeItemClient(u);
+      if(hit && shownLow.has(hit.name.toLowerCase())) continue;
+      if(hit){
+        chips.push(`<span class="cp-chip cp-chip-in">✓ ${esc(hit.name)}</span>`);
+        shownLow.add(hit.name.toLowerCase());
+      } else {
+        chips.push(`<span class="cp-chip cp-chip-extra">${esc(u)}</span>`);
+        shownLow.add(low);
+      }
+    }
+    for(const m of (x.missing||[])){
+      chips.push(`<span class="cp-chip cp-chip-miss">${esc(m)}</span>`);
+    }
+    const qOpen=openQuickAddDishId===x.id;
+    const availFridge=qOpen?items.filter(it=>!linkedIds.includes(it.id)):[];
+    const qTray=qOpen?`<div class="cp-qadd-tray" id="cp-qadd-${x.id}">
+      ${availFridge.length?`<div class="cp-qadd-chips">${availFridge.slice(0,12).map(it=>
+        `<button type="button" class="cp-qadd-chip" onclick="quickAddFridgeToDish(${x.id},${it.id})">+ ${esc(it.name)}</button>`
+      ).join('')}</div>`:''}
+      <div class="cp-qadd-row">
+        <input id="cp-qadd-in-${x.id}" type="text" maxlength="60" placeholder="Add fridge or missing ingredient…" autocomplete="off"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();quickAddTextToDish(${x.id});}">
+        <button type="button" onclick="quickAddTextToDish(${x.id})">Add</button>
+      </div>
+    </div>`:'';
+    return `<div class="cp-card${x.priority?' prio':''}" data-plan-id="${x.id}">
       <div class="cp-head">
         <div class="cp-title">${x.priority?'👉 ':''}${esc(x.title)}</div>
-        ${x.priority?'<span class="cp-prio-badge">👍 Priority</span>':''}
+        <div class="cp-badges">
+          ${x.target_date?`<span class="cp-date-badge">📅 ${esc(formatExactDate(x.target_date))}</span>`:''}
+          ${x.priority?'<span class="cp-prio-badge">👍 Priority</span>':''}
+        </div>
       </div>
       ${tags.length?`<div class="cp-tags">${tags.map(t=>`<span class="cp-tag">${esc(t)}</span>`).join('')}</div>`:''}
-      <div class="meta">Uses: ${(x.uses||[]).map(esc).join(', ')||'—'}${
-        (x.missing||[]).length?' · Need: '+x.missing.map(esc).join(', '):''}</div>
+      ${chips.length?`<div class="cp-ing-row">${chips.join('')}</div>`:''}
       ${x.steps?`<div style="font-size:14px;line-height:1.4">${esc(x.steps)}</div>`:''}
+      ${qTray}
       <div class="cp-acts">
-        <button type="button" class="ghost cp-prio-btn${x.priority?' on':''}" onclick="toggleCookPlanPriority(${x.id})">${x.priority?'👍 Prioritized':'👍 Prioritize'}</button>
+        <button type="button" class="ghost" onclick="openCookPlanModal(${x.id})">✏️ Edit</button>
+        <button type="button" class="ghost" onclick="toggleQuickAddToDish(${x.id})">${qOpen?'Done':'+ Add to dish'}</button>
         ${(x.missing||[]).length?`<button type="button" class="ghost" onclick="addMissingToShop(${x.id})">🛒 Add missing</button>`:''}
         <button type="button" class="ghost" onclick="delCookPlan(${x.id},true)">✓ Cooked</button>
+        <button type="button" class="ghost cp-prio-btn${x.priority?' on':''}" onclick="toggleCookPlanPriority(${x.id})">${x.priority?'👍 Prioritized':'👍 Prioritize'}</button>
         <button type="button" class="danger" onclick="delCookPlan(${x.id},false)" aria-label="Remove dish">✕</button>
       </div>
     </div>`;
   }).join('');
 }
+function toggleQuickAddToDish(id){
+  openQuickAddDishId=(openQuickAddDishId===id)?null:id;
+  renderCookPlan();
+  if(openQuickAddDishId===id){
+    const inp=document.getElementById('cp-qadd-in-'+id);
+    if(inp) setTimeout(()=>inp.focus(),20);
+  }
+}
+async function quickAddFridgeToDish(cpId,itemId){
+  const r=await fetch('/api/cook-plan/'+cpId,{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({add_fridge_item_id:itemId})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    haptic(8);
+    await loadCookPlan();
+    showToast('✓ Added fridge item to dish');
+  }
+}
+async function quickAddTextToDish(cpId){
+  const inp=document.getElementById('cp-qadd-in-'+cpId);
+  const val=(inp?inp.value:'').trim();
+  if(!val){ if(inp) inp.focus(); return; }
+  const r=await fetch('/api/cook-plan/'+cpId,{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({add_ingredient:val})});
+  if(r.status===401){ location.reload(); return; }
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){
+    if(inp) inp.value='';
+    haptic(8);
+    await loadCookPlan();
+    showToast(d.matched_fridge?('✓ Matched '+d.matched_fridge+' in your fridge'):('Added '+val));
+  } else {
+    showToast('⚠️ '+(d.error||'Could not add ingredient'));
+  }
+}
+function openCookPlanModal(editId,openAi){
+  const modal=document.getElementById('cp-modal'); if(!modal) return;
+  cpAiPrevSnapshot=null;
+  const undoEl=document.getElementById('cp-ai-undo');
+  if(undoEl) undoEl.style.display='none';
+  const statusEl=document.getElementById('cp-ai-status');
+  if(statusEl) statusEl.textContent='';
+  const promptEl=document.getElementById('cp-ai-prompt');
+  if(promptEl) promptEl.value='';
+  const missIn=document.getElementById('cp-miss-input');
+  if(missIn) missIn.value='';
+  const plan=editId?cookPlan.find(p=>p.id===editId):null;
+  cpModalEditId=plan?plan.id:null;
+  document.getElementById('cp-modal-title').textContent=plan?'Edit Cook Plan':'New Cook Plan';
+  document.getElementById('cp-title').value=plan?(plan.title||''):'';
+  document.getElementById('cp-date').value=plan?(plan.target_date||''):'';
+  document.getElementById('cp-steps').value=plan?(plan.steps||''):'';
+  const liveIds=new Set(items.map(it=>it.id));
+  cpModalFridgeIds=[];
+  if(plan){
+    for(const fid of (plan.fridge_item_ids||[])){
+      if(liveIds.has(fid) && !cpModalFridgeIds.includes(fid)) cpModalFridgeIds.push(fid);
+    }
+    if(plan.item_id && liveIds.has(plan.item_id) && !cpModalFridgeIds.includes(plan.item_id)){
+      cpModalFridgeIds.unshift(plan.item_id);
+    }
+    for(const u of (plan.uses||[])){
+      const hit=matchFridgeItemClient(u);
+      if(hit && !cpModalFridgeIds.includes(hit.id)) cpModalFridgeIds.push(hit.id);
+    }
+  }
+  cpModalMissing=plan?[...(plan.missing||[])]:[];
+  renderCookPlanModalChips();
+  toggleCookPlanAiBox(Boolean(openAi));
+  modal.style.display='flex';
+  setTimeout(()=>{
+    const target=openAi?document.getElementById('cp-ai-prompt'):document.getElementById('cp-title');
+    if(target) target.focus();
+  },40);
+}
+function closeCookPlanModal(){
+  const modal=document.getElementById('cp-modal');
+  if(modal) modal.style.display='none';
+  cpModalEditId=null;
+  cpAiPrevSnapshot=null;
+}
+function renderCookPlanModalChips(){
+  const fEl=document.getElementById('cp-fridge-chips');
+  if(fEl){
+    if(!items.length){
+      fEl.innerHTML='<span style="font-size:13px;color:var(--muted)">Your fridge is currently empty.</span>';
+    } else {
+      const selSet=new Set(cpModalFridgeIds);
+      fEl.innerHTML=items.map(it=>{
+        const on=selSet.has(it.id);
+        return `<button type="button" class="cp-fchip${on?' on':''}" data-fridge-id="${it.id}" aria-pressed="${on}" onclick="toggleCpFridgeChip(${it.id})">${on?'✓ ':'+ '}${esc(it.name)}</button>`;
+      }).join('');
+    }
+  }
+  const mEl=document.getElementById('cp-miss-chips');
+  if(mEl){
+    mEl.innerHTML=cpModalMissing.map((m,idx)=>
+      `<span class="cp-mchip">${esc(m)}<button type="button" onclick="removeCpMissing(${idx})" aria-label="Remove ${escAttr(m)}">×</button></span>`
+    ).join('');
+  }
+}
+function toggleCpFridgeChip(itemId){
+  const idx=cpModalFridgeIds.indexOf(itemId);
+  if(idx>=0) cpModalFridgeIds.splice(idx,1);
+  else cpModalFridgeIds.push(itemId);
+  playDoorSound('tap');
+  renderCookPlanModalChips();
+}
+function addCookPlanManualIng(){
+  const inp=document.getElementById('cp-miss-input'); if(!inp) return;
+  const raw=(inp.value||'').trim();
+  if(!raw){ inp.focus(); return; }
+  const parts=raw.split(',').map(s=>s.trim()).filter(Boolean);
+  const matchedNames=[];
+  for(const part of parts){
+    const hit=matchFridgeItemClient(part);
+    if(hit){
+      if(!cpModalFridgeIds.includes(hit.id)) cpModalFridgeIds.push(hit.id);
+      matchedNames.push(hit.name);
+      cpModalMissing=cpModalMissing.filter(m=>{
+        const mh=matchFridgeItemClient(m);
+        return !(mh && mh.id===hit.id);
+      });
+    } else {
+      const low=part.toLowerCase();
+      if(!cpModalMissing.some(x=>x.toLowerCase()===low)) cpModalMissing.push(part.slice(0,60));
+    }
+  }
+  inp.value='';
+  renderCookPlanModalChips();
+  if(matchedNames.length) showToast('✓ Matched '+matchedNames.join(', ')+' in your fridge');
+}
+function removeCpMissing(idx){
+  cpModalMissing.splice(idx,1);
+  renderCookPlanModalChips();
+}
+function toggleCookPlanAiBox(force){
+  const box=document.getElementById('cp-ai-box');
+  const btn=document.getElementById('cp-ai-toggle');
+  if(!box||!btn) return;
+  const open=(force!==undefined)?Boolean(force):(box.style.display==='none');
+  box.style.display=open?'flex':'none';
+  btn.classList.toggle('on',open);
+  btn.setAttribute('aria-expanded',String(open));
+  if(open){
+    const p=document.getElementById('cp-ai-prompt');
+    if(p){ box.scrollIntoView({block:'nearest'}); setTimeout(()=>p.focus(),30); }
+  }
+}
+async function runCookPlanAiAssist(){
+  const pEl=document.getElementById('cp-ai-prompt');
+  const goBtn=document.getElementById('cp-ai-go');
+  const stEl=document.getElementById('cp-ai-status');
+  const prompt=(pEl?pEl.value:'').trim();
+  if(!prompt){ if(pEl) pEl.focus(); return; }
+  if(goBtn) goBtn.disabled=true;
+  if(stEl) stEl.textContent='Thinking…';
+  try{
+    const cur={
+      title:document.getElementById('cp-title').value.trim(),
+      target_date:document.getElementById('cp-date').value.trim(),
+      fridge_item_ids:[...cpModalFridgeIds],
+      missing:[...cpModalMissing],
+      steps:document.getElementById('cp-steps').value.trim(),
+    };
+    const r=await fetch('/api/cook-plan/ai-assist',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({prompt,current:cur})});
+    if(r.status===401){ location.reload(); return; }
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){
+      if(stEl) stEl.textContent='⚠️ '+(d.error||'AI assist failed');
+      return;
+    }
+    cpAiPrevSnapshot=cur;
+    if(d.dish_name) document.getElementById('cp-title').value=d.dish_name;
+    cpModalFridgeIds=Array.isArray(d.fridge_item_ids)?d.fridge_item_ids.map(Number).filter(Number.isFinite):[];
+    cpModalMissing=Array.isArray(d.missing_ingredients)?d.missing_ingredients.slice():[];
+    if(typeof d.notes==='string') document.getElementById('cp-steps').value=d.notes;
+    renderCookPlanModalChips();
+    const undoEl=document.getElementById('cp-ai-undo');
+    const undoMsg=document.getElementById('cp-ai-undo-msg');
+    if(undoMsg) undoMsg.textContent=`✦ Filled by ${d.source==='ai'?'AI':'smart match'} (${cpModalFridgeIds.length} in fridge · ${cpModalMissing.length} missing) — review before saving`;
+    if(undoEl) undoEl.style.display='flex';
+    if(stEl) stEl.textContent=`Matched ${cpModalFridgeIds.length} fridge item(s) · ${cpModalMissing.length} missing`;
+    haptic(10);
+  }catch(e){
+    if(stEl) stEl.textContent='⚠️ '+e.message;
+  }finally{
+    if(goBtn) goBtn.disabled=false;
+  }
+}
+function undoCookPlanAiFill(){
+  if(!cpAiPrevSnapshot) return;
+  document.getElementById('cp-title').value=cpAiPrevSnapshot.title||'';
+  document.getElementById('cp-date').value=cpAiPrevSnapshot.target_date||'';
+  document.getElementById('cp-steps').value=cpAiPrevSnapshot.steps||'';
+  cpModalFridgeIds=[...(cpAiPrevSnapshot.fridge_item_ids||[])];
+  cpModalMissing=[...(cpAiPrevSnapshot.missing||[])];
+  cpAiPrevSnapshot=null;
+  renderCookPlanModalChips();
+  const undoEl=document.getElementById('cp-ai-undo');
+  if(undoEl) undoEl.style.display='none';
+  const stEl=document.getElementById('cp-ai-status');
+  if(stEl) stEl.textContent='Reverted AI fill.';
+  haptic(6);
+}
+async function saveCookPlanModal(){
+  // Also commit any typed-but-unclicked ingredient in #cp-miss-input
+  const missIn=document.getElementById('cp-miss-input');
+  if(missIn && missIn.value.trim()) addCookPlanManualIng();
+  const titleEl=document.getElementById('cp-title');
+  const title=(titleEl?titleEl.value:'').trim();
+  if(!title){
+    showToast('⚠️ Dish name is required');
+    if(titleEl) titleEl.focus();
+    return;
+  }
+  const saveBtn=document.getElementById('cp-save-btn');
+  if(saveBtn) saveBtn.disabled=true;
+  const payload={
+    title,
+    target_date:(document.getElementById('cp-date')?.value||'').trim(),
+    fridge_item_ids:cpModalFridgeIds,
+    missing:cpModalMissing,
+    steps:(document.getElementById('cp-steps')?.value||'').trim(),
+    keep_basics:true,
+  };
+  try{
+    const url=cpModalEditId?('/api/cook-plan/'+cpModalEditId):'/api/cook-plan';
+    const method=cpModalEditId?'PATCH':'POST';
+    const r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if(r.status===401){ location.reload(); return; }
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){ showToast('⚠️ '+(d.error||'Could not save plan')); return; }
+    const wasEdit=Boolean(cpModalEditId);
+    closeCookPlanModal();
+    toggleCookSection('plan',true);
+    haptic(10);
+    await loadCookPlan();
+    showToast(wasEdit?('✓ Updated: '+title):('📋 Saved to Cook Plan: '+title));
+  }finally{
+    if(saveBtn) saveBtn.disabled=false;
+  }
+}
 async function saveToCookPlan(idx,btn,prio){
   const rec=lastRecipes[idx]; if(!rec) return;
   if(btn) btn.disabled=true;
+  const matchedIds=[];
+  for(const u of (rec.uses||[])){
+    const hit=matchFridgeItemClient(u);
+    if(hit && !matchedIds.includes(hit.id)) matchedIds.push(hit.id);
+  }
   const r=await fetch('/api/cook-plan',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({...rec,priority:prio?1:0})});
+    body:JSON.stringify({...rec,fridge_item_ids:matchedIds,target_date:'',priority:prio?1:0})});
   if(r.status===401){ location.reload(); return; }
   if(r.ok){
-    if(btn){ btn.textContent=prio?'👍 Saved (Priority)':'✓ Saved'; }
+    if(btn){ btn.textContent=prio?'👍 Added (Priority)':'✓ Added to Cook Plan'; }
+    toggleCookSection('plan',true);
     haptic(10);
     await loadCookPlan();
-    showToast((prio?'👍 Saved as Priority: ':'📋 Saved to Cook Plan: ')+rec.title);
+    showToast((prio?'👍 Added as Priority: ':'📋 Added to Cook Plan: ')+rec.title);
   } else {
     if(btn) btn.disabled=false;
     showToast('⚠️ Could not save dish');
@@ -4381,6 +5327,7 @@ async function toggleCookPlanPriority(id){
 async function delCookPlan(id,cooked){
   const r=await fetch('/api/cook-plan/'+id+(cooked?'?cooked=1':''),{method:'DELETE'});
   if(r.ok){
+    if(openQuickAddDishId===id) openQuickAddDishId=null;
     await Promise.all([loadCookPlan(), load()]);
     showToast(cooked?'✓ Marked cooked and updated inventory':'Removed from Cook Plan');
   }
@@ -4416,15 +5363,36 @@ async function cookIdeas(btn){
       return;
     }
     lastRecipes=d.recipes||[];
-    el.innerHTML=lastRecipes.map((x,idx)=>`<div class="cp-card">
+    el.innerHTML=lastRecipes.map((x,idx)=>{
+      const chips=[];
+      const seenF=new Set();
+      for(const u of (x.uses||[])){
+        const hit=matchFridgeItemClient(u);
+        const lbl=hit?hit.name:u;
+        if(seenF.has(lbl.toLowerCase())) continue;
+        seenF.add(lbl.toLowerCase());
+        chips.push(`<span class="cp-chip cp-chip-in">✓ ${esc(lbl)}</span>`);
+      }
+      for(const m of (x.missing||[])){
+        const hit=matchFridgeItemClient(m);
+        if(hit){
+          if(!seenF.has(hit.name.toLowerCase())){
+            seenF.add(hit.name.toLowerCase());
+            chips.push(`<span class="cp-chip cp-chip-in">✓ ${esc(hit.name)}</span>`);
+          }
+        } else {
+          chips.push(`<span class="cp-chip cp-chip-miss">${esc(m)}</span>`);
+        }
+      }
+      return `<div class="cp-card">
       <div class="cp-title">${esc(x.title)}</div>
-      <div class="meta">Uses: ${(x.uses||[]).map(esc).join(', ')||'—'}${
-        (x.missing||[]).length?' · Need: '+x.missing.map(esc).join(', '):''}</div>
+      ${chips.length?`<div class="cp-ing-row">${chips.join('')}</div>`:''}
       <div style="font-size:14px;line-height:1.4">${esc(x.steps)}</div>
       <div class="cp-acts">
-        <button type="button" onclick="saveToCookPlan(${idx},this,false)">+ Save to Cook Plan</button>
-        <button type="button" class="ghost" onclick="saveToCookPlan(${idx},this,true)">👍 Save as Priority</button>
-      </div></div>`).join('')+
+        <button type="button" onclick="saveToCookPlan(${idx},this,false)">+ Add to Cook Plan</button>
+        <button type="button" class="ghost" onclick="saveToCookPlan(${idx},this,true)">👍 Add as Priority</button>
+      </div></div>`;
+    }).join('')+
       '<div class="row" style="margin-top:8px"><button type="button" class="ghost" onclick="clearCook()">Clear suggestions</button></div>';
     if(cb) cb.style.display='';
   }catch(e){
@@ -5064,6 +6032,251 @@ def _icon_png_uncached(size):
     ihdr = struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+_HAND_GRIP_CACHE = None
+_HAND_GRIP_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAU8AAAGQCAMAAAAZexI6AAADAFBMVEUAAADwuZf1xqXpqIfOhmrzwJ3ZlXe0Z1HGfGLim3rEdluo"
+    "W0dxNSi7c1vloX6MSDjvu6RaJBtnLCGXVkRjKB3YmoW6eWP////cpI9/AAD/AABtNinDbVTinoJ/f39tNyt7QzV2OztVAABuOS2q"
+    "VVWWUT54RTd5RDVVVVVtOi5cKSF/fwBVVQCKV0mcYlCxZVBsOi5RHRZ2Rzm0aVTMhGu7g23/f394QjP40LXeoH6BPS6QZlWESjqL"
+    "WU2TZFOse24+Pj7QgmQ/PwCqXEhqOy6VTkCYdmr518OIVUV8V0/FemL//wC7c1t4QTJkLiM/AADHdVzLe2KUaWZ7U0RcKyLjrqGA"
+    "STtuZWVmZjNuSjuyZlGFTD57PQDKmJZ6TEN8VDd/fz90S0V5aVTBdl2si4uqVQBdLCOZMzNmLiVVKioA////5M+winfJgF9/AH/P"
+    "qqqqAACqqqrQs5aqqlV8TEF8UjxeLiS3lXXOjoC0fFqcUj6kUT57QDAAAP/JhGiBTkEA/wDLjHKRSTiCSTmhTj1aKh7LfWGkXEtV"
+    "PypeNCl///+wa2v/qlXgjW7VuLjds6Xa2ra/n5+/v796UUHwxqr/AP9/f/9/v79/TGb//7+FTUKBTkCfXz+BUT6CUT+JUUOebmCM"
+    "cleZmWaZmZlmM0SjW0+ibFy1b2CubmGic2S7dGC8dWKyf5m2kbaqqn9jLyhqLyR/Kiq5oou//7+///9VVSrPfl1ISG1dRDNfMSde"
+    "MCPHf29eOS1cNC7Ie2DIeWHSgl7NgGPQgWPMmczUqn9fJB7csJzMzMz/qqrpv6r/1NT//3///9QAf38AAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABFtg/6AAABAHRSTlMA/v7+"
+    "/v/+/v7+/v77/v/+/v78/f7+/gH+AgHQ/v8Crv0FA5AD/k5tA235AgMu/adS/jNVqv4Cj/7//hZNFikRBFIEpzH+EP9JEq0BqKvT"
+    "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"
+)
+
+
+def _hand_grip_png():
+    global _HAND_GRIP_CACHE
+    if _HAND_GRIP_CACHE is None:
+        _HAND_GRIP_CACHE = base64.b64decode(_HAND_GRIP_B64)
+    return _HAND_GRIP_CACHE
 
 
 MANIFEST = json.dumps({
@@ -6283,6 +7496,9 @@ class Handler(BaseHTTPRequestHandler):
             size = 192 if "192" in path else 512
             return self._send(200, "image/png", _icon_png(size),
                               {"Cache-Control": "public, max-age=604800"})
+        if path == "/hand-grip.png":
+            return self._send(200, "image/png", _hand_grip_png(),
+                              {"Cache-Control": "public, max-age=604800"})
         if not self._authed():
             if path.startswith("/api/"):
                 return self._json({"error": "login required"}, 401)
@@ -6872,6 +8088,69 @@ class Handler(BaseHTTPRequestHandler):
             ranked, reason = _local_ai_sort(rows, prompt_text)
             return self._json({"ids": ranked, "source": "local",
                                "reason": reason, "prompt": prompt_text})
+        if path == "/api/cook-plan/ai-assist":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            prompt_text = str(d.get("prompt") or "").strip()
+            if not prompt_text:
+                return self._json({"error": "prompt required"}, 400)
+            if len(prompt_text) > 400:
+                return self._json({"error": "prompt too long (max 400 chars)"}, 400)
+            cur = d.get("current") if isinstance(d.get("current"), dict) else {}
+            with db() as conn:
+                inv_rows = conn.execute(
+                    "SELECT id, name, qty, unit, location, expiry, kind, added "
+                    "FROM items ORDER BY (expiry=''), expiry, name COLLATE NOCASE"
+                ).fetchall()
+            inv_lines = "; ".join(
+                f"{r['id']}:{r['name']} ({r['qty']:g}{(' ' + r['unit']) if r['unit'] else ''}"
+                + (f", exp {r['expiry']}" if r["expiry"] else "")
+                + (", leftover" if r["kind"] == "cooked" else "")
+                + ")"
+                for r in inv_rows[:100]) or "(fridge is empty)"
+            cur_summary = json.dumps({
+                "dish_name": str(cur.get("title") or cur.get("dish_name") or "")[:120],
+                "fridge_item_ids": (cur.get("fridge_item_ids") or [])[:24],
+                "missing_ingredients": (cur.get("missing") or cur.get("missing_ingredients") or [])[:20],
+                "notes": str(cur.get("steps") or cur.get("notes") or "")[:400],
+            })
+            ai_prompt = (
+                f"Today is {_today().isoformat()}. Live home fridge inventory (id:name): {inv_lines}. "
+                f"Current Cook Plan form draft: {cur_summary}. "
+                f'User request: "{prompt_text}". '
+                "Create or revise this single home-cooking dish plan based on the user request and current draft. "
+                "CRITICAL: Match every ingredient available in the live fridge inventory by its exact integer id in fridge_item_ids. "
+                "Never duplicate a fridge item inside missing_ingredients. Only put ingredients NOT in the fridge into missing_ingredients. "
+                "Omit trivial salt/water unless the user explicitly requested them. "
+                'Reply JSON only: {"dish_name":"","fridge_item_ids":[1,2],'
+                '"ingredients":["name"],"missing_ingredients":["name"],"notes":"2-4 short sentences"}')
+            out = _gemini_text(ai_prompt)
+            if isinstance(out, dict) and (
+                str(out.get("dish_name") or out.get("title") or "").strip()
+                or isinstance(out.get("fridge_item_ids"), list)
+                or isinstance(out.get("missing_ingredients"), list)
+            ):
+                matched_ids, uses, missing = _reconcile_plan_ingredients(
+                    inv_rows,
+                    raw_ids=out.get("fridge_item_ids"),
+                    raw_uses=out.get("ingredients") or out.get("uses"),
+                    raw_missing=out.get("missing_ingredients") or out.get("missing"),
+                    prompt_text=prompt_text,
+                    keep_basics=False,
+                    preserve_prompt_basics=True,
+                )
+                dish_name = str(out.get("dish_name") or out.get("title") or cur.get("title") or "Planned Dish").strip()[:120]
+                notes = str(out.get("notes") or out.get("steps") or "").strip()[:800]
+                return self._json({
+                    "dish_name": dish_name,
+                    "fridge_item_ids": matched_ids,
+                    "uses": uses,
+                    "missing_ingredients": missing,
+                    "notes": notes,
+                    "source": "ai",
+                })
+            return self._json(_local_cook_plan_assist(inv_rows, prompt_text, cur))
         if path == "/api/cook-plan":
             d = self._body()
             if d is None:
@@ -6879,9 +8158,15 @@ class Handler(BaseHTTPRequestHandler):
             title = str(d.get("title") or "").strip()[:120]
             if not title:
                 return self._json({"error": "title required"}, 400)
-            uses = [str(x).strip()[:60] for x in (d.get("uses") or [])[:12] if str(x).strip()]
-            missing = _filter_pantry_basics(d.get("missing") or [])
-            steps = str(d.get("steps") or "").strip()[:800]
+            target_date = _valid_target_date(d.get("target_date"))
+            if target_date is None:
+                return self._json({"error": "invalid target_date (use YYYY-MM-DD)"}, 400)
+            raw_ids = d.get("fridge_item_ids") if isinstance(d.get("fridge_item_ids"), list) else []
+            raw_uses = d.get("uses") if isinstance(d.get("uses"), list) else []
+            raw_missing = d.get("missing") if isinstance(d.get("missing"), list) else (
+                d.get("missing_ingredients") if isinstance(d.get("missing_ingredients"), list) else [])
+            keep_basics = bool(d.get("keep_basics"))
+            steps = str(d.get("steps") if d.get("steps") is not None else (d.get("notes") or "")).strip()[:800]
             cuisine = str(d.get("cuisine") or "any").strip()[:30] or "any"
             meal_style = str(d.get("meal_style") or "any").strip().lower()
             if meal_style not in COOK_STYLE_LABELS:
@@ -6892,11 +8177,21 @@ class Handler(BaseHTTPRequestHandler):
             priority = 1 if d.get("priority") else 0
             created = _now().strftime("%Y-%m-%d %H:%M")
             with db() as conn:
+                inv_rows = conn.execute(
+                    "SELECT id, name, qty, unit, location, expiry, kind FROM items "
+                    "ORDER BY (expiry=''), expiry, name COLLATE NOCASE"
+                ).fetchall()
+                matched_ids, uses, missing = _reconcile_plan_ingredients(
+                    inv_rows, raw_ids=raw_ids, raw_uses=raw_uses, raw_missing=raw_missing,
+                    keep_basics=keep_basics,
+                )
                 cur = conn.execute(
                     "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
-                    "cuisine, meal_style, diet, priority, created) VALUES (?,?,?,?,?,?,?,?,?)",
+                    "cuisine, meal_style, diet, priority, created, target_date, item_ids_json) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (title, json.dumps(uses), json.dumps(missing), steps,
-                     cuisine, meal_style, diet, priority, created))
+                     cuisine, meal_style, diet, priority, created,
+                     target_date, json.dumps(matched_ids)))
                 conn.commit()
                 row = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cur.lastrowid,)).fetchone()
             return self._json(_serialize_cook_plan(row), 201)
@@ -7233,18 +8528,18 @@ class Handler(BaseHTTPRequestHandler):
                     (item_id,)).fetchone()
                 if existing:
                     conn.execute(
-                        "UPDATE cook_plan SET uses_json=?, planned_qty=? WHERE id=?",
-                        (uses_json, new_p, existing["id"]))
+                        "UPDATE cook_plan SET uses_json=?, planned_qty=?, item_ids_json=? WHERE id=?",
+                        (uses_json, new_p, json.dumps([item_id]), existing["id"]))
                     cp_id = existing["id"]
                 else:
                     cur = conn.execute(
                         "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
-                        "cuisine, meal_style, diet, priority, created, item_id, planned_qty) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "cuisine, meal_style, diet, priority, created, item_id, planned_qty, item_ids_json) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (row["name"], uses_json, "[]",
                          f"Planned {qty_label} from {row['location']}.",
                          "any", "any", "none", 0, _now().strftime("%Y-%m-%d %H:%M"),
-                         item_id, new_p))
+                         item_id, new_p, json.dumps([item_id])))
                     cp_id = cur.lastrowid
                 conn.commit()
             return self._json({
@@ -7357,14 +8652,87 @@ class Handler(BaseHTTPRequestHandler):
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
+            cp_id = int(parts[2])
             with db() as conn:
-                row = conn.execute("SELECT priority FROM cook_plan WHERE id=?", (int(parts[2]),)).fetchone()
+                row = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
                 if row is None:
                     return self._json({"error": "not found"}, 404)
-                prio = (1 if d["priority"] else 0) if "priority" in d else (0 if row["priority"] else 1)
-                conn.execute("UPDATE cook_plan SET priority=? WHERE id=?", (prio, int(parts[2])))
+                cur_cp = _serialize_cook_plan(row)
+                edit_keys = {"title", "target_date", "fridge_item_ids", "uses", "missing",
+                             "missing_ingredients", "steps", "notes", "cuisine", "meal_style",
+                             "diet", "add_ingredient", "add_fridge_item_id"}
+                if not any(k in d for k in edit_keys):
+                    prio = (1 if d["priority"] else 0) if "priority" in d else (0 if cur_cp["priority"] else 1)
+                    conn.execute("UPDATE cook_plan SET priority=? WHERE id=?", (prio, cp_id))
+                    conn.commit()
+                    return self._json({"ok": True, "priority": prio})
+                title = str(d.get("title") if "title" in d else cur_cp["title"]).strip()[:120]
+                if not title:
+                    return self._json({"error": "title required"}, 400)
+                if "target_date" in d:
+                    target_date = _valid_target_date(d.get("target_date"))
+                    if target_date is None:
+                        return self._json({"error": "invalid target_date (use YYYY-MM-DD)"}, 400)
+                else:
+                    target_date = cur_cp["target_date"]
+                inv_rows = conn.execute(
+                    "SELECT id, name, qty, unit, location, expiry, kind FROM items "
+                    "ORDER BY (expiry=''), expiry, name COLLATE NOCASE"
+                ).fetchall()
+                raw_ids = list(d["fridge_item_ids"]) if isinstance(d.get("fridge_item_ids"), list) else list(cur_cp["fridge_item_ids"])
+                raw_uses = list(d["uses"]) if isinstance(d.get("uses"), list) else ([] if "fridge_item_ids" in d else list(cur_cp["uses"]))
+                if isinstance(d.get("missing"), list):
+                    raw_missing = list(d["missing"])
+                elif isinstance(d.get("missing_ingredients"), list):
+                    raw_missing = list(d["missing_ingredients"])
+                else:
+                    raw_missing = list(cur_cp["missing"])
+                matched_fridge_name = ""
+                if "add_fridge_item_id" in d:
+                    try:
+                        aid = int(d["add_fridge_item_id"])
+                        if aid not in raw_ids:
+                            raw_ids.append(aid)
+                    except (TypeError, ValueError):
+                        pass
+                if "add_ingredient" in d:
+                    add_txt = str(d.get("add_ingredient") or "").strip()[:60]
+                    if add_txt:
+                        hit = _match_fridge_item(add_txt, inv_rows)
+                        if hit is not None:
+                            if int(hit["id"]) not in raw_ids:
+                                raw_ids.append(int(hit["id"]))
+                            matched_fridge_name = hit["name"]
+                        else:
+                            raw_missing.append(add_txt)
+                keep_basics = bool(d.get("keep_basics", True))
+                matched_ids, uses, missing = _reconcile_plan_ingredients(
+                    inv_rows, raw_ids=raw_ids, raw_uses=raw_uses, raw_missing=raw_missing,
+                    keep_basics=keep_basics,
+                )
+                steps = str(
+                    d["steps"] if "steps" in d else (d["notes"] if "notes" in d else cur_cp["steps"])
+                ).strip()[:800]
+                cuisine = str(d.get("cuisine") if "cuisine" in d else cur_cp["cuisine"]).strip()[:30] or "any"
+                meal_style = str(d.get("meal_style") if "meal_style" in d else cur_cp["meal_style"]).strip().lower()
+                if meal_style not in COOK_STYLE_LABELS:
+                    meal_style = cur_cp["meal_style"]
+                diet = str(d.get("diet") if "diet" in d else cur_cp["diet"]).strip().lower()
+                if diet not in COOK_DIET_LABELS:
+                    diet = cur_cp["diet"]
+                prio = (1 if d["priority"] else 0) if "priority" in d else cur_cp["priority"]
+                conn.execute(
+                    "UPDATE cook_plan SET title=?, target_date=?, item_ids_json=?, uses_json=?, "
+                    "missing_json=?, steps=?, cuisine=?, meal_style=?, diet=?, priority=? WHERE id=?",
+                    (title, target_date, json.dumps(matched_ids), json.dumps(uses),
+                     json.dumps(missing), steps, cuisine, meal_style, diet, prio, cp_id))
                 conn.commit()
-            return self._json({"ok": True, "priority": prio})
+                updated = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
+            res = _serialize_cook_plan(updated)
+            res["ok"] = True
+            if matched_fridge_name:
+                res["matched_fridge"] = matched_fridge_name
+            return self._json(res)
         if len(parts) != 3 or parts[:2] != ["api", "items"] or not parts[2].isdigit():
             return self._json({"error": "not found"}, 404)
         d = self._body()

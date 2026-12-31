@@ -374,7 +374,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.37")
+        self.assertEqual(app.APP_VERSION, "5.38")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -844,7 +844,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                 os.environ["FRIDGE_VOSK_MODEL"] = prev_env
 
     def test_v534_inventory_voice_search_ui_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.37")
+        self.assertEqual(app.APP_VERSION, "5.38")
         # Inventory mic button must run Voice Search in place, NOT switch to +Add.
         self.assertIn(
             'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
@@ -905,16 +905,15 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertIn('class="photo-btn" id="receipt-head"', scan_grid)
         self.assertIn("📷 Scan receipt", scan_panel)
         self.assertIn("🖼️ Upload from Photo/File", scan_panel)
-        # Fridge View Side-by-Side Spotlight, unified expiry pill, Date added popover, Move dropdown, and compartment hint.
+        # Unified single full-width item detail panel across Fridge View and List View, unified expiry pill, Date added popover, Move dropdown, and compartment hint.
         for tok in (
-            ".shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))",
-            "grid-column:2 / -1",
-            "spotlight-block",
+            ".detail-full{width:100%}",
+            "detail-block",
             'class="st-ico-btn"',
             'class="st-close"',
             'class="st-added-wrap"',
             'class="st-move-trigger"',
-            'class="st-shop-btn"',
+            'class="st-shop-btn',
             "Tap item for details",
             "function formatExactDate(",
             "function detailExpiryHtml(",
@@ -1137,11 +1136,12 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertNotIn("btn.querySelector('.chevron').textContent=open?'▼':'▶'", app.PAGE)
         self.assertIn(".setting-body{padding:10px 0 14px}", app.PAGE)
         self.assertIn('id="edit-genicon-wrap"', app.PAGE)
-        tray_src = app.PAGE.split("const trayHtml=(i,showThumb)=>{", 1)[1].split("const tileHtml=i=>", 1)[0]
+        tray_src = app.PAGE.split("const renderItemDetail=i=>{", 1)[1].split("const tileHtml=i=>", 1)[0]
         self.assertNotIn("genIcon(", tray_src)
         self.assertNotIn("🎨 Icon", tray_src)
         self.assertIn("const listRowHtml=i=>{", app.PAGE)
-        self.assertIn("trayHtml(i,true)", app.PAGE)
+        self.assertIn('class="detail-full">${renderItemDetail(i)}', app.PAGE)
+        self.assertIn('class="detail-full">${renderItemDetail(selItem)}', app.PAGE)
         self.assertIn("fzone-ico", app.PAGE)
         for tok in (
             'id="search-suggest"', 'id="sort-popover"', 'id="ai-sort-input"',
@@ -1313,6 +1313,284 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         inv_after_cook = [x for x in json.loads(self.request("GET", "/api/items")[2]) if x["id"] == id_chicken][0]
         self.assertEqual(inv_after_cook["qty"], 1.0)
         self.assertEqual(inv_after_cook["planned_qty"], 0.0)
+
+    def test_v538_unified_detail_cook_plan_sort_filter_and_dev_guards(self):
+        # 1. Production app.py must stay 100% free of dev preview watcher/reload hooks.
+        app_src = Path(app.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("__preview_mtime", app_src)
+        self.assertNotIn("PREVIEW_RELOADING", app_src)
+        # 2. _scratch/ sandbox folder must be gitignored.
+        gitignore = (Path(app.__file__).parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("_scratch/", gitignore.splitlines())
+        # 3. Single unified full-width detail card (no 2-card Spotlight split), amber->green shopping toggle, no-wrap expiry pill, and Search bar above urgent pills.
+        self.assertNotIn("shelf-spotlight", app.PAGE)
+        self.assertNotIn("tileHtml(selItem)", app.PAGE)
+        self.assertLess(app.PAGE.index('id="inv-toolbar"'), app.PAGE.index('id="urgent-strip"'))
+        for tok in (
+            "const renderItemDetail=i=>{",
+            'class="detail-full">${renderItemDetail(i)}',
+            'class="detail-full">${renderItemDetail(selItem)}',
+            'class="st-top"',
+            'class="st-hero-ico"',
+            "width:68px;height:68px;flex:0 0 68px;border-radius:16px",
+            ".shelf-grid.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}",
+            ".hand-hold{position:relative;padding:38px 0 90px 48px",
+            ".hand-card-box{position:relative;width:100%}",
+            ".hand-grip-img{position:absolute;left:0;top:-23.53%;height:191.76%",
+            'class="hand-grip-img" src="/hand-grip.png"',
+            "body.has-sel main{padding-bottom:118px}",
+            "function isInShopping(i)",
+            ".st-shop-btn.added{",
+            "✓ In shopping list",
+            "white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis",
+            "@media (max-width:520px){",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # 4. Cook Plan first sort, composable In Cook Plan & Fresh filters, collapsed .in-plan indicator, active indicator & reset.
+        sort_pills = app.PAGE.split('id="sp-sort-pills"', 1)[1].split("</div>", 1)[0]
+        self.assertIn('data-sort="cook_plan"', sort_pills)
+        self.assertIn("🍳 Cook Plan first", sort_pills)
+        flt_pills = app.PAGE.split('id="sp-filter-pills"', 1)[1].split("</div>", 1)[0]
+        self.assertIn('id="sp-plan-filter"', flt_pills)
+        self.assertIn("🍳 In Cook Plan", flt_pills)
+        self.assertIn('data-flt="raw"', flt_pills)
+        self.assertIn("🥕 Fresh", flt_pills)
+        for tok in (
+            "let sortBy='expiry', quickFilter='all', planFilter=false",
+            "function isInCookPlan(i)",
+            "function sortInventoryItems(list)",
+            "if(sortBy==='cook_plan'){",
+            "function togglePlanFilter()",
+            "if(planFilter) shown=shown.filter(isInCookPlan);",
+            "if(v==='all') planFilter=false;",
+            "Boolean(aiSortIds||sortBy!=='expiry'||effFlt!=='all'||planFilter||zoneFilter)",
+            ".shelf-item.in-plan{",
+            ".list-row.in-plan{",
+            "No items are in your Cook Plan yet.",
+            "Clear filter",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # 5. Verify /hand-grip.png serves valid PNG bytes & Cook Plan reservation / shopping toggle data flow.
+        st_hg, hdr_hg, body_hg = self.request("GET", "/hand-grip.png", headers={"Cookie": ""})
+        self.assertEqual(st_hg, 200)
+        self.assertEqual(hdr_hg.get("Content-Type"), "image/png")
+        self.assertTrue(body_hg.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(body_hg), 5000)
+        self.assertLess(len(body_hg), 35000)
+        st, _, b_a = self.request("POST", "/api/items", {
+            "name": "Zebra Squash", "qty": 2, "unit": "Pcs", "location": "Fridge", "expiry": "2027-01-10"})
+        self.assertEqual(st, 201)
+        id_a = json.loads(b_a)["id"]
+        st, _, b_b = self.request("POST", "/api/items", {
+            "name": "Apple Slices", "qty": 2, "unit": "pack", "location": "Fridge", "expiry": "2027-01-03"})
+        self.assertEqual(st, 201)
+        id_b = json.loads(b_b)["id"]
+        # Reserve Zebra Squash (later expiry) in Cook Plan; bootstrap must reflect planned_qty > 0 and item_id in cook_plan.
+        self.assertEqual(self.request("POST", f"/api/items/{id_a}/plan", {"qty": 1})[0], 200)
+        boot = json.loads(self.request("GET", "/api/bootstrap")[2])
+        by_id = {x["id"]: x for x in boot["items"]}
+        self.assertEqual(by_id[id_a]["planned_qty"], 1.0)
+        self.assertEqual(by_id[id_b]["planned_qty"], 0.0)
+        # Verify exact sort priority (Cook Plan first -> expiry soonest -> name A-Z) on bootstrap items.
+        fridge_items = [x for x in boot["items"] if x["location"] == "Fridge"]
+        cp_item_ids = {cp["item_id"] for cp in boot["cook_plan"] if cp.get("item_id")}
+        ordered = sorted(
+            fridge_items,
+            key=lambda x: (0 if (x["planned_qty"] > 0 or x["id"] in cp_item_ids) else 1,
+                           x["expiry"] or "9999", x["name"].lower()),
+        )
+        self.assertEqual(ordered[0]["id"], id_a)
+        # Composable filter: In Cook Plan AND Fresh keeps Zebra Squash only.
+        filtered = [x for x in fridge_items
+                    if (x["planned_qty"] > 0 or x["id"] in cp_item_ids) and x["kind"] != "cooked"]
+        self.assertEqual([x["id"] for x in filtered], [id_a])
+
+    def test_v538_cook_plan_manager_ai_assist_smart_matching_and_sync(self):
+        # 1. UI guards: collapsible sections, empty state, modal, inline AI assistant, undo banner, and promote flow.
+        for tok in (
+            'id="cook-plan-head"', 'id="cook-plan-body"', 'id="cook-plan-badge"',
+            'id="cook-ideas-head"', 'id="cook-ideas-body"', "toggleCookSection('plan')",
+            "toggleCookSection('ideas')", "+ New Plan", "✦ Ask AI",
+            'id="cp-modal"', 'id="cp-title"', 'id="cp-date"', 'id="cp-fridge-chips"',
+            'id="cp-miss-input"', 'id="cp-miss-chips"', 'id="cp-steps"',
+            "Green = in fridge", "Yellow = not in fridge",
+            'id="cp-ai-toggle"', 'id="cp-ai-box"', 'id="cp-ai-prompt"',
+            'id="cp-ai-undo"', "Undo AI fill", "Save Plan",
+            "+ Add to dish", "✏️ Edit", "+ Add to Cook Plan", "✓ Added to Cook Plan",
+            "cp.fridge_item_ids.includes(i.id)",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # Ensure Section 2 info button is NOT nested inside cook-ideas-head <button>.
+        idx_h = app.PAGE.index('id="cook-ideas-head"')
+        end_h = app.PAGE.index("</button>", idx_h)
+        idx_tip = app.PAGE.index('data-tip="cook"', idx_h)
+        self.assertGreater(idx_tip, end_h)
+        # Cook Plan must start empty (never auto-generated / pre-populated).
+        self.assertEqual(json.loads(self.request("GET", "/api/cook-plan")[2]), [])
+
+        # 2. Seed fridge items to test smart green vs. yellow matching & false-positive guards.
+        def add_item(name, expiry="2027-01-15", loc="Fridge", kind="raw"):
+            st, _, b = self.request("POST", "/api/items", {
+                "name": name, "qty": 2, "unit": "pack", "location": loc, "expiry": expiry, "kind": kind
+            })
+            self.assertEqual(st, 201, b)
+            return json.loads(b)["id"]
+
+        id_salmon = add_item("Salmon Steak", "2027-01-20")
+        id_spinach = add_item("Spinach", "2027-01-05")
+        id_yogurt = add_item("Greek Yogurt", "2027-01-12")
+        id_eggs = add_item("Eggs", "2027-01-18")
+        id_coconut = add_item("Fresh Coconut", "2027-01-08")
+        id_milk = add_item("Organic Milk", "2027-01-04", loc="Door")
+
+        # 3. Manual Cook Plan CRUD + optional target_date validation + smart green/yellow reconciliation.
+        self.assertEqual(
+            self.request("POST", "/api/cook-plan", {"title": "Bad Date", "target_date": "13/99/2027"})[0], 400
+        )
+        st, _, b_create = self.request("POST", "/api/cook-plan", {
+            "title": "Garlic Butter Salmon",
+            "target_date": "",
+            "fridge_item_ids": [id_salmon],
+            # "fresh baby spinach" & "2 large eggs" match live fridge items -> must move to GREEN, NOT duplicate in missing!
+            # "soy sauce" kept because manual keep_basics=True; "eggplant" & "coconut milk" must NOT false-match Eggs/Coconut/Milk.
+            "missing": ["fresh baby spinach", "2 large eggs", "garlic", "soy sauce", "eggplant", "coconut milk"],
+            "steps": "Sear salmon and wilt spinach.",
+            "keep_basics": True,
+        })
+        self.assertEqual(st, 201, b_create)
+        cp = json.loads(b_create)
+        self.assertEqual(cp["title"], "Garlic Butter Salmon")
+        self.assertEqual(cp["target_date"], "")
+        self.assertEqual(set(cp["fridge_item_ids"]), {id_salmon, id_spinach, id_eggs})
+        self.assertEqual(cp["missing"], ["garlic", "soy sauce", "eggplant", "coconut milk"])
+
+        # Edit existing plan (set target_date, update title/notes, link Greek Yogurt).
+        st, _, b_edit = self.request("PATCH", f"/api/cook-plan/{cp['id']}", {
+            "title": "Herbed Garlic Salmon",
+            "target_date": "2027-01-09",
+            "fridge_item_ids": [id_salmon, id_spinach],
+            "missing": ["lemon", "yogurt"],
+            "steps": "Pan sear 4 min per side.",
+            "keep_basics": True,
+        })
+        self.assertEqual(st, 200, b_edit)
+        cp_ed = json.loads(b_edit)
+        self.assertEqual(cp_ed["title"], "Herbed Garlic Salmon")
+        self.assertEqual(cp_ed["target_date"], "2027-01-09")
+        # "yogurt" in missing must auto-match Greek Yogurt (green) and not stay in yellow missing!
+        self.assertEqual(set(cp_ed["fridge_item_ids"]), {id_salmon, id_spinach, id_yogurt})
+        self.assertEqual(cp_ed["missing"], ["lemon"])
+
+        # Quick "+ Add to dish" via PATCH: fridge match -> green, non-fridge -> yellow.
+        st, _, b_qa1 = self.request("PATCH", f"/api/cook-plan/{cp['id']}", {"add_ingredient": "milk"})
+        self.assertEqual(st, 200, b_qa1)
+        qa1 = json.loads(b_qa1)
+        self.assertEqual(qa1.get("matched_fridge"), "Organic Milk")
+        self.assertIn(id_milk, qa1["fridge_item_ids"])
+        self.assertEqual(qa1["missing"], ["lemon"])
+
+        st, _, b_qa2 = self.request("PATCH", f"/api/cook-plan/{cp['id']}", {"add_ingredient": "fresh dill"})
+        self.assertEqual(st, 200, b_qa2)
+        qa2 = json.loads(b_qa2)
+        self.assertEqual(qa2["missing"], ["lemon", "fresh dill"])
+
+        # 4. Inline AI Dish Assistant endpoint (/api/cook-plan/ai-assist): auth, CSRF, validation, smart matching, 0 DB writes.
+        self.assertEqual(
+            self.request("POST", "/api/cook-plan/ai-assist", {"prompt": "salmon bowl"}, headers={"Cookie": ""})[0], 401
+        )
+        self.assertEqual(
+            self.request("POST", "/api/cook-plan/ai-assist", {"prompt": "salmon bowl"},
+                         headers={"Origin": "https://evil.example"})[0], 403
+        )
+        self.assertEqual(self.request("POST", "/api/cook-plan/ai-assist", {"prompt": "   "})[0], 400)
+        self.assertEqual(self.request("POST", "/api/cook-plan/ai-assist", {"prompt": "x" * 401})[0], 400)
+
+        with app.db() as conn:
+            cp_count_before = conn.execute("SELECT COUNT(*) FROM cook_plan").fetchone()[0]
+
+        prev_gemini = app._gemini_text
+        try:
+            # Gemini path: AI mistakenly puts "spinach" into missing_ingredients -> server must move it to green fridge_item_ids!
+            app._gemini_text = lambda p: {
+                "dish_name": "Creamy Spinach Salmon",
+                "fridge_item_ids": [id_salmon],
+                "ingredients": ["Salmon Steak", "Greek Yogurt"],
+                "missing_ingredients": ["spinach", "lemon", "capers", "salt"],
+                "notes": "Sear salmon, wilt spinach, finish with yogurt and lemon.",
+            }
+            st, _, b_ai = self.request("POST", "/api/cook-plan/ai-assist", {
+                "prompt": "Make a creamy salmon dinner",
+                "current": {"title": "", "fridge_item_ids": [], "missing": [], "steps": ""},
+            })
+            self.assertEqual(st, 200, b_ai)
+            ai_res = json.loads(b_ai)
+            self.assertEqual(ai_res["source"], "ai")
+            self.assertEqual(ai_res["dish_name"], "Creamy Spinach Salmon")
+            self.assertEqual(set(ai_res["fridge_item_ids"]), {id_salmon, id_yogurt, id_spinach})
+            self.assertEqual(ai_res["missing_ingredients"], ["lemon", "capers"])
+
+            # Local fallback path (offline / no Gemini key) still separates green fridge matches from yellow missing.
+            app._gemini_text = lambda p: None
+            st, _, b_loc = self.request("POST", "/api/cook-plan/ai-assist", {
+                "prompt": "Salmon skillet with spinach, garlic and shallots",
+                "current": {"title": "", "fridge_item_ids": [], "missing": [], "steps": ""},
+            })
+            self.assertEqual(st, 200, b_loc)
+            loc_res = json.loads(b_loc)
+            self.assertEqual(loc_res["source"], "local")
+            self.assertIn(id_salmon, loc_res["fridge_item_ids"])
+            self.assertIn(id_spinach, loc_res["fridge_item_ids"])
+            self.assertIn("garlic", [x.lower() for x in loc_res["missing_ingredients"]])
+            self.assertIn("shallots", [x.lower() for x in loc_res["missing_ingredients"]])
+            self.assertNotIn("spinach", [x.lower() for x in loc_res["missing_ingredients"]])
+        finally:
+            app._gemini_text = prev_gemini
+
+        # Confirm AI Dish Assistant is strictly non-destructive (0 rows added to cook_plan).
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cook_plan").fetchone()[0], cp_count_before)
+
+        # 5. Promote a "Cook from what we have" dish into Cook Plan + Inventory sort/filter sync via fridge_item_ids.
+        prev_gemini = app._gemini_text
+        try:
+            app._gemini_text = lambda p: {"recipes": [{
+                "title": "Coconut Egg Curry",
+                "uses": ["Fresh Coconut", "Eggs"],
+                "missing": ["curry paste", "salt", "spinach"],
+                "steps": "Simmer coconut with curry paste and poached eggs.",
+            }]}
+            st, _, b_cook = self.request("POST", "/api/cook", {"cuisine": "Thai"})
+            self.assertEqual(st, 200, b_cook)
+            rec = json.loads(b_cook)["recipes"][0]
+        finally:
+            app._gemini_text = prev_gemini
+
+        st, _, b_prom = self.request("POST", "/api/cook-plan", {**rec, "target_date": "", "priority": 0})
+        self.assertEqual(st, 201, b_prom)
+        prom = json.loads(b_prom)
+        self.assertEqual(prom["title"], "Coconut Egg Curry")
+        self.assertEqual(prom["target_date"], "")
+        self.assertEqual(set(prom["fridge_item_ids"]), {id_coconut, id_eggs, id_spinach})
+        self.assertEqual(prom["missing"], ["curry paste"])
+
+        # Inventory sort/filter sync: delete first plan so only Coconut Egg Curry remains; Eggs (later expiry) must sort before unplanned Salmon Steak!
+        self.assertEqual(self.request("DELETE", f"/api/cook-plan/{cp['id']}")[0], 200)
+        boot = json.loads(self.request("GET", "/api/bootstrap")[2])
+        linked_ids = {
+            fid for row in boot["cook_plan"]
+            for fid in (row.get("fridge_item_ids") or [])
+        }
+        self.assertEqual(linked_ids, {id_coconut, id_eggs, id_spinach})
+        fridge_only = [x for x in boot["items"] if x["location"] == "Fridge"]
+        ordered = sorted(
+            fridge_only,
+            key=lambda x: (0 if (x["planned_qty"] > 0 or x["id"] in linked_ids) else 1,
+                           x["expiry"] or "9999", x["name"].lower()),
+        )
+        # All 3 planned Fridge items (Spinach, Coconut, Eggs) float ahead of unplanned Yogurt (exp 2027-01-12) & Salmon!
+        self.assertEqual([x["id"] for x in ordered[:3]], [id_spinach, id_coconut, id_eggs])
+        in_plan_only = [x["id"] for x in fridge_only if (x["planned_qty"] > 0 or x["id"] in linked_ids)]
+        self.assertEqual(set(in_plan_only), {id_spinach, id_coconut, id_eggs})
 
 
 if __name__ == "__main__":
