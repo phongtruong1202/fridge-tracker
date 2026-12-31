@@ -374,7 +374,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.35")
+        self.assertEqual(app.APP_VERSION, "5.36")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -842,7 +842,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                 os.environ["FRIDGE_VOSK_MODEL"] = prev_env
 
     def test_v534_inventory_voice_search_ui_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.35")
+        self.assertEqual(app.APP_VERSION, "5.36")
         # Inventory mic button must run Voice Search in place, NOT switch to +Add.
         self.assertIn(
             'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
@@ -895,6 +895,26 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         i_more = sub_add.index('id="more-opt-head"')
         i_cta = sub_add.index('id="addbtn"')
         self.assertTrue(i_form < i_exp < i_more < i_cta)
+        # Scan tab: 2x2 button grid including Import receipt revealing Scan receipt + Upload from Photo/File.
+        scan_panel = sub_add.split('id="add-panel-scan"', 1)[1].split('id="add-panel-quick"', 1)[0]
+        scan_grid = scan_panel.split('class="scan-grid"', 1)[1].split('id="scan-status"', 1)[0]
+        self.assertIn('id="receipt-head"', scan_grid)
+        self.assertIn('class="photo-btn" id="receipt-head"', scan_grid)
+        self.assertIn("📷 Scan receipt", scan_panel)
+        self.assertIn("🖼️ Upload from Photo/File", scan_panel)
+        # Fridge View Side-by-Side Spotlight, exact expiry date helper, and inline non-overlapping (i) icons.
+        for tok in (
+            ".shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))",
+            "grid-column:2 / -1",
+            "spotlight-block",
+            'class="st-close"',
+            "function formatExactDate(",
+            "function detailExpiryHtml(",
+            "No expiry date",
+            ".shelf-tray .info-pair>button:not(.info-btn){padding-right:16px}",
+            ".shelf-tray .info-pair .info-btn{position:absolute;top:-7px;right:-7px",
+        ):
+            self.assertIn(tok, app.PAGE)
         # Immersive Fridge View, closed-door HUD + sticky note, and 1-tap zone move hooks.
         for tok in (
             'id="door-hud"', 'id="door-note"', 'id="view-btn-fridge"', 'id="view-btn-list"',

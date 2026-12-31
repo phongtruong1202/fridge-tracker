@@ -39,8 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.35"
-APP_UPDATED = "2026-12-30 19:28 PST"
+APP_VERSION = "5.36"
+APP_UPDATED = "2026-12-30 20:20 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -1164,13 +1164,29 @@ PAGE = """<!doctype html>
     background:#e0f2fe;color:#075985;white-space:nowrap;font-variant-numeric:tabular-nums}
   .shelf-item .si-exp.soon{background:#ffedd5;color:#c2410c}
   .shelf-item .si-exp.expired{background:#dc2626;color:#fff}
-  .shelf-tray{margin:8px 2px 4px;padding:12px;border-radius:12px;background:var(--input);
-    border:1px solid var(--accent);display:flex;flex-direction:column;gap:8px;
+  .shelf-spotlight{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;padding:0 2px}
+  .shelf-spotlight>.shelf-item{height:100%;justify-content:center;gap:6px}
+  .shelf-tray{grid-column:2 / -1;height:100%;margin:0;padding:10px;border-radius:12px;background:var(--input);
+    border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:7px;min-width:0;
     transition:opacity .15s ease,transform .15s ease}
-  .shelf-tray .st-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .shelf-tray .st-title{flex:1;min-width:120px}
-  .shelf-tray .st-acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-  .shelf-tray .st-acts button{font-size:13px;padding:7px 11px;min-height:36px}
+  .shelf-tray .st-head{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}
+  .shelf-tray .st-name{font-size:15px;font-weight:700;line-height:1.25;overflow-wrap:anywhere;flex:1;min-width:0}
+  .shelf-tray .st-close{width:26px;height:26px;flex:0 0 26px;padding:0;border-radius:999px;
+    background:var(--ghost-bg);color:var(--muted);border:0;font-size:14px;line-height:1;
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .shelf-tray .st-exp{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12px;line-height:1.3}
+  .shelf-tray .st-exp .exp-pill{font-size:12px;padding:2px 8px}
+  .shelf-tray .st-date{color:var(--muted);font-size:12px;font-weight:600;white-space:nowrap}
+  .shelf-tray .st-qty{display:flex;align-items:center;gap:6px}
+  .shelf-tray .qtybtn{width:34px;height:34px;flex:0 0 34px;font-size:18px;border-radius:9px}
+  .shelf-tray .qty{min-width:44px;font-size:14px}
+  .shelf-tray .st-acts{display:flex;gap:11px 10px;flex-wrap:wrap;align-items:center;padding-top:6px}
+  .shelf-tray .st-acts button:not(.info-btn){font-size:12px;padding:6px 10px;min-height:32px;border-radius:9px}
+  .shelf-tray .info-pair{position:relative;display:inline-flex;align-items:center;margin-right:4px}
+  .shelf-tray .info-pair>button:not(.info-btn){padding-right:16px}
+  .shelf-tray .info-pair .info-btn{position:absolute;top:-7px;right:-7px;width:20px;height:20px;
+    flex:0 0 20px;font-size:11px;z-index:2}
+  .shelf-tray .move-btn{font-size:11px!important;padding:4px 8px!important;min-height:28px}
   .move-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%}
   .move-row span{font-size:12px;font-weight:600;color:var(--muted)}
   .move-btn{font-size:12px!important;padding:6px 10px!important;border-radius:999px!important;min-height:32px}
@@ -1193,8 +1209,11 @@ PAGE = """<!doctype html>
   .more-opt-box .chips.has-tips{margin-top:0}
   .add-cta{width:100%;height:48px;margin-top:12px;font-size:17px;border-radius:12px}
   .voice-panel-hint{font-size:13px;color:var(--muted);margin:8px 0 0;line-height:1.4}
-  .scan-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-  .scan-grid .photo-btn{font-size:12px;padding:12px 4px;gap:4px;flex-direction:column;min-height:64px}
+  .scan-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .scan-grid .photo-btn{font-size:14px;padding:14px 8px;gap:5px;flex-direction:column;min-height:74px}
+  .scan-grid .photo-btn .sc-ico{font-size:22px;line-height:1}
+  .scan-grid .photo-btn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .receipt-tray{margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
   .quick-sec{margin-bottom:14px}
   .quick-sec:last-child{margin-bottom:0}
   .quick-sec-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}
@@ -1366,31 +1385,23 @@ PAGE = """<!doctype html>
   <div id="add-panel-scan" style="display:none">
   <div class="card">
     <div class="scan-grid">
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()"><span>🔍</span><span>Scan item</span></button><button type="button" class="info-btn" data-tip="scan" aria-label="Info: Scan item">i</button></div>
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()"><span>🖼️</span><span>From photo</span></button><button type="button" class="info-btn" data-tip="photo" aria-label="Info: From photo">i</button></div>
-      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()"><span>🏷️</span><span>Barcode</span></button><button type="button" class="info-btn" data-tip="barcode" aria-label="Info: Barcode">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan').click()"><span class="sc-ico">🔍</span><span>Scan item</span></button><button type="button" class="info-btn" data-tip="scan" aria-label="Info: Scan item">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('item-scan-file').click()"><span class="sc-ico">🖼️</span><span>From photo</span></button><button type="button" class="info-btn" data-tip="photo" aria-label="Info: From photo">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" onclick="document.getElementById('barcode-photo').click()"><span class="sc-ico">🏷️</span><span>Barcode</span></button><button type="button" class="info-btn" data-tip="barcode" aria-label="Info: Barcode">i</button></div>
+      <div class="tip-wrap"><button type="button" class="photo-btn" id="receipt-head" aria-expanded="false" aria-controls="receipt-box" onclick="toggleReceipt()"><span class="sc-ico">🧾</span><span>Import receipt</span></button><button type="button" class="info-btn" data-tip="receipt" aria-label="Info: Import receipt">i</button></div>
     </div>
-    <p id="scan-status" class="voice-panel-hint" aria-live="polite"></p>
-  </div>
-  <div class="card">
-    <div class="expand-row">
-      <button class="expand-head" id="receipt-head" aria-expanded="false"
-        aria-controls="receipt-box" onclick="toggleReceipt()">
-        <span>🧾 Import receipt</span><span class="chevron">▶</span>
-      </button>
-      <button type="button" class="info-btn" data-tip="receipt" aria-label="Info: Import receipt">i</button>
-    </div>
-    <div id="receipt-box" style="display:none;margin-top:10px">
+    <p id="scan-status" class="voice-panel-hint" aria-live="polite" style="display:none"></p>
+    <div id="receipt-box" class="receipt-tray" style="display:none">
       <div class="row">
-        <button onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt</button>
-        <button class="ghost" onclick="document.getElementById('receipt-file').click()">🖼️ Photo / file</button>
+        <button type="button" onclick="document.getElementById('receipt-photo').click()">📷 Scan receipt</button>
+        <button type="button" class="ghost" onclick="document.getElementById('receipt-file').click()">🖼️ Upload from Photo/File</button>
         <input type="file" id="receipt-photo" accept="image/*" capture="environment"
           style="display:none" onchange="scanReceipt(this)">
         <input type="file" id="receipt-file" accept="image/*,.txt,text/plain"
           style="display:none" onchange="scanReceipt(this)">
       </div>
       <p id="receipt-status" style="color:var(--muted);font-size:14px;margin:8px 0">
-        Point the camera at the receipt — the Pi reads it. Or paste text below.
+        Point the camera at the receipt — the Pi reads it. Or upload a photo/file or paste text below.
         Review every line before adding; expiry is a suggestion.</p>
       <button class="expand-head" id="ocr-head" aria-expanded="false"
         aria-controls="ocr-box" onclick="toggleOcr()" style="font-size:15px">
@@ -2357,11 +2368,16 @@ function itemIcon(i){
   return `<div class="thumb-emoji">${hit?hit[1]:'🧊'}</div>`;
 }
 let pendingPhoto=null;
+function setScanStatus(msg){
+  const st=document.getElementById('scan-status');
+  if(!st) return;
+  st.textContent=msg||'';
+  st.style.display=msg?'block':'none';
+}
 async function scanItem(input){
   const file=input.files[0]; if(!file) return;
-  const st=document.getElementById('scan-status')||document.getElementById('photo-state');
   const pst=document.getElementById('photo-state');
-  st.textContent='Reading label…';
+  setScanStatus('Reading label…');
   try{
     const img=await createImageBitmap(file);
     const scale=Math.min(1.5,2000/Math.max(img.width,img.height));
@@ -2373,7 +2389,7 @@ async function scanItem(input){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
     const d=await r.json();
-    if(!r.ok){st.textContent=d.error||'Scan failed';return;}
+    if(!r.ok){setScanStatus(d.error||'Scan failed');return;}
     const filled=[];
     if(d.name){ const el=document.getElementById('name'); el.value=d.name; filled.push(el); }
     if(d.qty){ const el=document.getElementById('qty'); el.value=d.qty; filled.push(el); }
@@ -2386,19 +2402,18 @@ async function scanItem(input){
       c2.getContext('2d').drawImage(img,0,0,c2.width,c2.height);
       pendingPhoto=c2.toDataURL('image/jpeg',0.85).split(',')[1];
     }
-    st.textContent='';
+    setScanStatus('');
     if(pst) pst.textContent='photo ready ✓';
     setAddMode('manual');
     toggleMoreOpts(true);
     flashFields(filled);
     showToast('Label read — review & tap Add to Fridge ✓');
-  }catch(e){st.textContent='Scan failed: '+e.message;}
+  }catch(e){setScanStatus('Scan failed: '+e.message);}
   input.value='';
 }
 async function scanBarcode(input){
   const file=input.files[0]; if(!file) return;
-  const st=document.getElementById('scan-status')||document.getElementById('photo-state');
-  st.textContent='Reading barcode…';
+  setScanStatus('Reading barcode…');
   try{
     const img=await createImageBitmap(file);
     const scale=Math.min(1,1600/Math.max(img.width,img.height));
@@ -2409,16 +2424,16 @@ async function scanBarcode(input){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:c.toDataURL('image/jpeg',0.92).split(',')[1]})});
     const d=await r.json();
-    if(!r.ok){st.textContent=d.error||'Barcode failed';return;}
+    if(!r.ok){setScanStatus(d.error||'Barcode failed');return;}
     const filled=[];
     const nameEl=document.getElementById('name'); nameEl.value=d.name; filled.push(nameEl);
     if(d.qty){ const el=document.getElementById('qty'); el.value=d.qty; filled.push(el); }
     if(d.unit){ setUnit(d.unit); filled.push(document.getElementById('unit')); }
-    st.textContent='';
+    setScanStatus('');
     setAddMode('manual');
     flashFields(filled);
     showToast('Found via Open Food Facts — review & tap Add to Fridge ✓');
-  }catch(e){st.textContent='Barcode failed: '+e.message;}
+  }catch(e){setScanStatus('Barcode failed: '+e.message);}
   input.value='';
 }
 async function pickPhoto(input){
@@ -2537,6 +2552,21 @@ function shortExpiryPill(d){
   if(n<=3) return '<span class="si-exp soon">⏰ '+n+'d</span>';
   return '<span class="si-exp">'+n+'d</span>';
 }
+function formatExactDate(d){
+  if(!d) return '';
+  const dt=new Date(d+'T00:00');
+  if(Number.isNaN(dt.getTime())) return d;
+  return dt.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+}
+function detailExpiryHtml(d){
+  if(!d) return '<span class="st-date">No expiry date</span>';
+  const n=daysLeft(d), fmt=esc(formatExactDate(d));
+  if(n===null) return '<span class="st-date">No expiry date</span>';
+  if(n<0) return `<span class="exp-pill expired">☠️ expired ${-n}d ago</span><span class="st-date">· ${fmt}</span>`;
+  if(n===0) return `<span class="exp-pill expired">⚠️ expires today</span><span class="st-date">· ${fmt}</span>`;
+  if(n<=3) return `<span class="exp-pill soon">⏰ expires in ${n}d</span><span class="st-date">· ${fmt}</span>`;
+  return `<span class="exp-pill">📅 expires in ${n}d</span><span class="st-date">· ${fmt}</span>`;
+}
 let _renderTimer=null;
 function debouncedRender(){clearTimeout(_renderTimer);_renderTimer=setTimeout(render,100);}
 function render(){
@@ -2578,22 +2608,23 @@ function render(){
     const zones=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
     if(rest.length) zones.push('Non-fridge');
     const trayHtml=i=>`<div class="shelf-tray" onclick="event.stopPropagation()">
-      <div class="st-top">
-        <div class="st-title"><div class="name" style="font-size:16px">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
-        <div class="meta">${expiryHtml(i.expiry)||esc(i.location)}</div></div>
-        <div class="qtyctl">
-          <button class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
-          <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
-          <button class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
-        </div>
+      <div class="st-head">
+        <div class="st-name">${esc(i.name)}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':''}</div>
+        <button type="button" class="st-close" onclick="selectShelfItem(${i.id})" aria-label="Close item details" title="Close">×</button>
+      </div>
+      <div class="st-exp">${detailExpiryHtml(i.expiry)}</div>
+      <div class="st-qty">
+        <button type="button" class="qtybtn ghost" onclick="bump(${i.id},-1)">−</button>
+        <div class="qty">${i.qty}${i.unit?' '+esc(i.unit):''}</div>
+        <button type="button" class="qtybtn ghost" onclick="bump(${i.id},1)">+</button>
       </div>
       ${moveButtons(i)}
       <div class="st-acts">
-        <button class="ghost" onclick="edit(${i.id})">Edit</button>
-        <span class="info-pair"><button class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
-        <span class="info-pair"><button class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
-        <button class="danger" onclick="used(${i.id})">Used up</button>
-        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
+        <button type="button" class="ghost" onclick="edit(${i.id})">Edit</button>
+        <span class="info-pair"><button type="button" class="ghost" onclick="genIcon(${i.id},this)">🎨 Icon</button><button type="button" class="info-btn" data-tip="genIcon" aria-label="Info: Icon">i</button></span>
+        <span class="info-pair"><button type="button" class="need" onclick="need(${i.id})">Need</button><button type="button" class="info-btn" data-tip="need" aria-label="Info: Need">i</button></span>
+        <button type="button" class="danger" onclick="used(${i.id})">Used up</button>
+        ${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?`<button type="button" style="background:#7f1d1d;color:#fff;border:none" onclick="tossExpired(${i.id})">☠️ Toss expired</button>`:''}
       </div>
     </div>`;
     const tileHtml=i=>`<div data-item-id="${i.id}" class="shelf-item${selectedShelfId===i.id?' sel':''}${i.kind==='cooked'?' cooked':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="selectShelfItem(${i.id})">
@@ -2608,14 +2639,19 @@ function render(){
       const rows=isLegacy?rest:shown.filter(i=>i.location===loc);
       const open=!collapsed[loc];
       const zCls=loc==='Freezer'?' fzone-freezer':loc==='Crisper'?' fzone-crisper':loc==='Door'?' fzone-door':isLegacy?' fzone-legacy':'';
+      const ledgeCls=(loc==='Door'?'door-rail':'shelf-ledge');
       let shelvesHtml='';
       if(open){
-        for(let idx=0;idx<rows.length;idx+=3){
-          const chunk=rows.slice(idx,idx+3);
-          const selItem=chunk.find(x=>x.id===selectedShelfId);
+        const selItem=rows.find(x=>x.id===selectedShelfId);
+        const gridRows=selItem?rows.filter(x=>x.id!==selItem.id):rows;
+        if(selItem){
+          shelvesHtml+=`<div class="shelf-block spotlight-block"><div class="shelf-spotlight">${tileHtml(selItem)}${trayHtml(selItem)}</div>`+
+            `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
+        }
+        for(let idx=0;idx<gridRows.length;idx+=3){
+          const chunk=gridRows.slice(idx,idx+3);
           shelvesHtml+=`<div class="shelf-block"><div class="shelf-grid">${chunk.map(tileHtml).join('')}</div>`+
-            `<div class="${loc==='Door'?'door-rail':'shelf-ledge'}" aria-hidden="true"></div>`+
-            (selItem?trayHtml(selItem):'')+`</div>`;
+            `<div class="${ledgeCls}" aria-hidden="true"></div></div>`;
         }
       }
       return `<section class="fzone${zCls}">`+
@@ -3322,9 +3358,12 @@ function toggleOcr(){
 }
 function toggleReceipt(){
   const b=document.getElementById('receipt-box');
+  const h=document.getElementById('receipt-head');
+  if(!b||!h) return;
   const open=b.style.display==='none';
   b.style.display=open?'':'none';
-  document.getElementById('receipt-head').setAttribute('aria-expanded',open);
+  h.setAttribute('aria-expanded',String(open));
+  h.classList.toggle('on',open);
 }
 async function scanReceipt(input){
   const file=input.files[0]; if(!file) return;
