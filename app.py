@@ -14,11 +14,13 @@ next to this file (chmod 600). Without a password, auth is OFF and anyone
 on the LAN can use the app -- set one before enabling remote access.
 """
 import base64
+import calendar
 import gzip
 import shutil
 import struct
 import subprocess
 import threading
+import unicodedata
 import urllib.request
 import zlib
 import hashlib
@@ -36,8 +38,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.32"
-APP_UPDATED = "2026-12-30 15:00 PST"
+APP_VERSION = "5.33"
+APP_UPDATED = "2026-12-30 16:50 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -118,6 +120,274 @@ def _parse_item(d):
     if kind == "cooked" and not expiry:
         expiry = (_today() + timedelta(days=3)).isoformat()
     return (name[:100], qty, unit, location, expiry, _today().isoformat(), kind)
+
+
+_SPOKEN_NUMS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "half": 0.5, "quarter": 0.25,
+}
+_SPOKEN_UNITS = {
+    "pcs": "Pcs", "pc": "Pcs", "piece": "Pcs", "pieces": "Pcs",
+    "pack": "pack", "packs": "pack", "pkg": "pack", "pkgs": "pack",
+    "package": "pack", "packages": "pack", "pkt": "pack",
+    "bag": "bag", "bags": "bag", "box": "box", "boxes": "box",
+    "bottle": "bottle", "bottles": "bottle", "can": "can", "cans": "can",
+    "jar": "jar", "jars": "jar", "carton": "carton", "cartons": "carton",
+    "tray": "tray", "trays": "tray", "tub": "tub", "tubs": "tub",
+    "loaf": "loaf", "loaves": "loaf", "bunch": "bunch", "bunches": "bunch",
+    "dozen": "dozen", "doz": "dozen",
+    "lb": "lb", "lbs": "lb", "pound": "lb", "pounds": "lb",
+    "oz": "oz", "ounce": "oz", "ounces": "oz",
+    "kg": "kg", "kgs": "kg", "kilo": "kg", "kilos": "kg",
+    "kilogram": "kg", "kilograms": "kg",
+    "g": "g", "gram": "g", "grams": "g",
+    "ml": "ml", "milliliter": "ml", "milliliters": "ml",
+    "l": "L", "liter": "L", "liters": "L", "litre": "L", "litres": "L",
+    "gal": "gallon", "gallon": "gallon", "gallons": "gallon",
+}
+_SPOKEN_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_SPOKEN_WEEKDAYS = {
+    "mon": 0, "monday": 0, "tue": 1, "tues": 1, "tuesday": 1,
+    "wed": 2, "wednesday": 2, "thu": 3, "thur": 3, "thurs": 3, "thursday": 3,
+    "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6,
+}
+_SPOKEN_LOCS = [
+    ("fridge door", "Door"), ("refrigerator door", "Door"), ("door", "Door"),
+    ("deep freeze", "Freezer"), ("freezer", "Freezer"),
+    ("refrigerator", "Fridge"), ("fridge", "Fridge"), ("cooler", "Fridge"),
+    ("pantry", "Pantry"), ("cupboard", "Pantry"),
+    ("kitchen counter", "Counter"), ("countertop", "Counter"), ("counter", "Counter"),
+    ("cabinet", "Cabinet"), ("bathroom", "Bathroom"), ("bath", "Bathroom"),
+    ("household", "Household"), ("laundry", "Household"),
+]
+_EXP_PREFIX = (
+    r"(?:(?:expires?|expiring|expiry|best\s+before|best\s+by|good\s+(?:until|til|thru|through|for)|"
+    r"use\s+(?:by|within)|exp\.?|by|on)\s+)"
+)
+_NUM_ALT = r"(?:\d+(?:\.\d+)?|" + "|".join(sorted(_SPOKEN_NUMS.keys(), key=len, reverse=True)) + r")"
+_UNIT_ALT = "|".join(sorted(_SPOKEN_UNITS.keys(), key=len, reverse=True))
+_MONTH_ALT = "|".join(sorted(_SPOKEN_MONTHS.keys(), key=len, reverse=True))
+_WD_ALT = "|".join(sorted(_SPOKEN_WEEKDAYS.keys(), key=len, reverse=True))
+_LOC_ALT = "|".join(re.escape(k) for k, _ in _SPOKEN_LOCS)
+_LOC_LOOKUP = dict(_SPOKEN_LOCS)
+
+
+def _add_months(base, months):
+    total = (base.month - 1) + months
+    year = base.year + total // 12
+    month = (total % 12) + 1
+    day = min(base.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _parse_num_token(tok):
+    low = tok.lower()
+    if low in _SPOKEN_NUMS:
+        return _SPOKEN_NUMS[low]
+    try:
+        v = float(low)
+        if not math.isfinite(v) or v <= 0 or v > MAX_QTY:
+            return None
+        return int(v) if v.is_integer() else v
+    except ValueError:
+        return None
+
+
+def _safe_month_day(today, month, day, year=None):
+    y = year if year is not None else today.year
+    try:
+        d = date(y, month, day)
+    except ValueError:
+        if month == 2 and day == 29 and year is None:
+            for offset in range(1, 5):
+                try:
+                    return date(today.year + offset, 2, 29)
+                except ValueError:
+                    continue
+        return None
+    if year is None and d < today:
+        try:
+            d = date(today.year + 1, month, day)
+        except ValueError:
+            return None
+    return d
+
+
+def _strip_span(s, m):
+    return s[:m.start()] + " " + s[m.end():]
+
+
+def parse_spoken_item(text, today=None):
+    """Pure stdlib natural-language parser for spoken/typed grocery item drafts.
+
+    Never writes to SQLite. Preserves Unicode/Vietnamese characters cleanly.
+    """
+    raw = unicodedata.normalize("NFC", str(text or "")).strip()
+    ref_today = today if isinstance(today, date) else _today()
+    work = raw
+    expiry = ""
+
+    # 1) Extract expiry date FIRST so date numbers never collide with qty.
+    m = re.search(rf"(?i)(?:{_EXP_PREFIX})?\b(20\d{{2}})-(\d{{1,2}})-(\d{{1,2}})\b", work)
+    if m:
+        try:
+            expiry = date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+            work = _strip_span(work, m)
+        except ValueError:
+            pass
+
+    if not expiry:
+        m = re.search(
+            rf"(?i)(?:{_EXP_PREFIX})?\b(?:in|within|for)\s+({_NUM_ALT})\s+(day|days|week|weeks|month|months)\b",
+            work)
+        if m:
+            n = _parse_num_token(m.group(1))
+            if n is not None:
+                unit_t = m.group(2).lower()
+                if unit_t.startswith("day"):
+                    expiry = (ref_today + timedelta(days=round(n))).isoformat()
+                elif unit_t.startswith("week"):
+                    expiry = (ref_today + timedelta(days=round(n * 7))).isoformat()
+                else:
+                    expiry = _add_months(ref_today, max(1, round(n))).isoformat()
+                work = _strip_span(work, m)
+
+    if not expiry:
+        m = re.search(rf"(?i)(?:{_EXP_PREFIX})?\b(today|tomorrow)\b", work)
+        if m:
+            offset = 1 if m.group(1).lower() == "tomorrow" else 0
+            expiry = (ref_today + timedelta(days=offset)).isoformat()
+            work = _strip_span(work, m)
+
+    if not expiry:
+        m = re.search(
+            rf"(?i)(?:({_EXP_PREFIX})|(this|next)\s+)(?:(this|next)\s+)?\b({_WD_ALT})\b",
+            work)
+        if m:
+            qual = (m.group(2) or m.group(3) or "").lower()
+            wd = _SPOKEN_WEEKDAYS[m.group(4).lower()]
+            delta = (wd - ref_today.weekday()) % 7
+            if qual == "next":
+                days = delta + 7 if delta > 0 else 7
+            elif qual == "this":
+                days = delta
+            else:
+                days = delta or 7
+            expiry = (ref_today + timedelta(days=days)).isoformat()
+            work = _strip_span(work, m)
+
+    if not expiry:
+        m = re.search(
+            rf"(?i)(?:{_EXP_PREFIX})?\b({_MONTH_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(20\d{{2}}))?\b",
+            work)
+        if m:
+            mon = _SPOKEN_MONTHS[m.group(1).lower()]
+            day = int(m.group(2))
+            yr = int(m.group(3)) if m.group(3) else None
+            d_obj = _safe_month_day(ref_today, mon, day, yr)
+            if d_obj:
+                expiry = d_obj.isoformat()
+                work = _strip_span(work, m)
+
+    if not expiry:
+        # Numeric M/D requires an explicit expiry prefix so "80/20 ground beef" is never misparsed.
+        m = re.search(
+            rf"(?i){_EXP_PREFIX}(\d{{1,2}})/(\d{{1,2}})(?:/(20\d{{2}}|\d{{2}}))?\b",
+            work)
+        if m:
+            mon, day = int(m.group(1)), int(m.group(2))
+            yr = None
+            if m.group(3):
+                yr = int(m.group(3))
+                if yr < 100:
+                    yr += 2000
+            d_obj = _safe_month_day(ref_today, mon, day, yr)
+            if d_obj:
+                expiry = d_obj.isoformat()
+                work = _strip_span(work, m)
+
+    # 2) Extract location (strip prepositional phrases; preserve standalone "frozen" in name).
+    location = ""
+    m = re.search(
+        rf"(?i)(?:(?<![\w])(?:in|into|to|on|inside|for)\s+(?:the\s+)?({_LOC_ALT})(?![\w]))",
+        work)
+    if m:
+        location = _LOC_LOOKUP[m.group(1).lower()]
+        work = _strip_span(work, m)
+    else:
+        m = re.search(r"(?i)(?<![\w])frozen(?![\w])", work)
+        if m:
+            location = "Freezer"
+
+    # 3) Strip leading action filler words.
+    work = re.sub(
+        r"(?i)^\s*(?:(?:please|add|put|save|store|log|track|got|bought)\s+)+",
+        "", work)
+
+    # 4) Extract quantity + unit.
+    qty = 1
+    unit = ""
+    m = re.search(
+        rf"(?i)(?<![\w])(?:(half|quarter)\s+(?:a|an)\s+|(?:a|an)\s+(half|quarter)\s+)({_UNIT_ALT})(?![\w])(?:\s+of\b)?",
+        work)
+    if m:
+        word = (m.group(1) or m.group(2)).lower()
+        qty = _SPOKEN_NUMS[word]
+        unit = _SPOKEN_UNITS[m.group(3).lower()]
+        work = _strip_span(work, m)
+    else:
+        m = re.search(
+            rf"(?i)(?<![\w/%])({_NUM_ALT})(?![/%])\s*(?:x\s*)?({_UNIT_ALT})(?![\w])(?:\s+of\b)?",
+            work)
+        if m:
+            n = _parse_num_token(m.group(1))
+            if n is not None:
+                qty = n
+                unit = _SPOKEN_UNITS[m.group(2).lower()]
+                work = _strip_span(work, m)
+        else:
+            m = re.search(
+                rf"(?i)(?<![\w/%])({_NUM_ALT})(?![/%])\s*x(?![\w])",
+                work)
+            if m:
+                n = _parse_num_token(m.group(1))
+                if n is not None:
+                    qty = n
+                    work = _strip_span(work, m)
+            else:
+                # Leading bare quantity like "3 apples", "two avocados", "a banana".
+                m = re.search(rf"(?i)^\s*({_NUM_ALT})(?![/%])(?:\s+of)?(?=\s+[\w])", work)
+                if m:
+                    n = _parse_num_token(m.group(1))
+                    if n is not None:
+                        qty = n
+                        work = work[m.end():]
+
+    # 5) Clean remaining item name while preserving Unicode/Vietnamese diacritics.
+    name = re.sub(r"\s+", " ", work).strip(" ,.-;:")
+    name = re.sub(r"(?i)^(?:(?:of|the|in|into|to|on|for|at)\s+)+", "", name)
+    name = re.sub(r"(?i)(?:\s+(?:of|the|in|into|to|on|for|at|and))+$", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" ,.-;:")[:100]
+    if isinstance(qty, float) and qty.is_integer():
+        qty = int(qty)
+
+    return {
+        "name": name,
+        "qty": qty,
+        "unit": unit,
+        "location": location,
+        "expiry": expiry,
+        "raw_text": raw,
+    }
 
 
 def _token(exp):
@@ -397,15 +667,21 @@ PAGE = """<!doctype html>
     border-radius:10px;padding:7px 14px;cursor:pointer}
   button{transition:transform .12s ease,opacity .12s ease,background .15s ease;
     -webkit-tap-highlight-color:transparent;touch-action:manipulation}
-  button:active{transform:scale(.96);opacity:.85}
+  button:active{transform:scale(.97);opacity:.88}
+  .item{transition:transform .14s ease,opacity .18s ease}
+  .item:active{transform:scale(.97)}
   .chip:active,.qtybtn:active{transform:scale(.92)}
   .tabs button:active{transform:scale(.98)}
   @keyframes fadeSlide{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  @keyframes itemIn{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
   .card{animation:fadeSlide .25s ease both}
+  .item.item-enter{animation:itemIn .22s ease-out both}
+  .item.item-leave{opacity:0;transform:translateX(24px) scale(.97);pointer-events:none}
   #toast{transition:opacity .2s ease,transform .2s ease}
   @media (prefers-reduced-motion:reduce){
     button,.item,.card,#toast{transition:none;animation:none}
-    button:active{transform:none}
+    button:active,.item:active{transform:none}
+    .item.item-enter,.item.item-leave{animation:none;transition:none}
   }
   header,main{transition:opacity .8s ease}
   body.splash header,body.splash main{opacity:0;pointer-events:none}
@@ -473,7 +749,7 @@ PAGE = """<!doctype html>
   header{position:sticky;top:0;z-index:30;background:var(--bar);color:var(--text);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid var(--border);padding:calc(10px + env(safe-area-inset-top)) 16px 10px}
   .tabs{background:var(--bar);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-top:1px solid var(--border)}
   .tabs button{background:transparent!important;color:var(--muted);border:0;border-radius:12px;padding:6px 4px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;font-weight:600;line-height:1.1}
-  .tabs button .t-ico{font-size:20px;line-height:1}
+  .tabs button .t-ico{font-size:20px;line-height:1;height:20px;display:inline-flex;align-items:center;justify-content:center}
   .tabs button.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent)}
   :root[data-theme="dark"] .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tabs button.on{color:color-mix(in srgb,var(--accent) 45%,#ffffff)}}
@@ -483,33 +759,88 @@ PAGE = """<!doctype html>
   .tabs button{white-space:nowrap}
   .t-label{white-space:nowrap}
 
-  #doors{position:fixed;inset:0;z-index:70;perspective:1200px;pointer-events:none}
+  #fridge-light{position:fixed;inset:0;z-index:25;pointer-events:none;opacity:0;
+    background:radial-gradient(ellipse 95% 42% at 50% 0%,rgba(224,242,254,.44),rgba(255,255,255,.12) 48%,transparent 78%);
+    transition:opacity .32s ease-out}
+  #fridge-light.on{opacity:1}
+  :root[data-theme="dark"] #fridge-light{background:radial-gradient(ellipse 95% 42% at 50% 0%,rgba(186,230,253,.20),rgba(224,242,254,.06) 48%,transparent 78%)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) #fridge-light{background:radial-gradient(ellipse 95% 42% at 50% 0%,rgba(186,230,253,.20),rgba(224,242,254,.06) 48%,transparent 78%)}}
+  #vapor{position:fixed;inset:0;z-index:65;pointer-events:none;overflow:hidden;display:none}
+  #vapor.puff{display:block}
+  #vapor .wisp{position:absolute;top:14%;width:58vw;max-width:300px;height:30vh;max-height:240px;
+    border-radius:50%;opacity:0;
+    background:radial-gradient(ellipse at center,rgba(224,242,254,.55) 0%,rgba(241,245,249,.22) 48%,transparent 74%)}
+  #vapor .w1{left:4%}
+  #vapor .w2{left:24%;top:8%}
+  #vapor .w3{right:4%;top:18%}
+  @keyframes vaporDrift{
+    0%{opacity:0;transform:translate3d(0,-12px,0) scale(.86)}
+    24%{opacity:.65;transform:translate3d(0,18px,0) scale(1)}
+    100%{opacity:0;transform:translate3d(0,96px,0) scale(1.18)}
+  }
+  #vapor.puff .w1{animation:vaporDrift .68s ease-out both}
+  #vapor.puff .w2{animation:vaporDrift .72s .06s ease-out both}
+  #vapor.puff .w3{animation:vaporDrift .66s .11s ease-out both}
+  .freezer-head{position:relative;overflow:hidden;border-radius:8px}
+  .freezer-head::after{content:'';position:absolute;inset:0;pointer-events:none;opacity:0;
+    background:linear-gradient(110deg,transparent 20%,rgba(186,230,253,.55) 50%,transparent 80%);
+    transform:translateX(-120%)}
+  @keyframes frostSheen{
+    0%{opacity:0;transform:translateX(-120%)}
+    25%{opacity:.95}
+    100%{opacity:0;transform:translateX(120%)}
+  }
+  .freezer-head.frost-sheen::after{animation:frostSheen .65s ease-out both}
+  #doors{position:fixed;inset:0;z-index:70;-webkit-perspective:1200px;perspective:1200px;pointer-events:auto}
+  #doors.gone{visibility:hidden;opacity:0;pointer-events:none}
   #doors .door{position:absolute;top:0;bottom:0;width:50.5%;overflow:hidden;
     background:linear-gradient(180deg,#334155,#1e293b);
-    transition:transform .55s cubic-bezier(.3,.7,.3,1);will-change:transform}
-  #doors .door.left{left:0;transform-origin:left center;border-right:1px solid rgba(255,255,255,.15)}
-  #doors .door.right{right:0;transform-origin:right center;border-left:1px solid rgba(255,255,255,.15)}
+    -webkit-transform-style:preserve-3d;transform-style:preserve-3d;
+    -webkit-backface-visibility:hidden;backface-visibility:hidden;
+    transition:transform .55s cubic-bezier(.3,.7,.3,1)}
+  #doors.animating .door{will-change:transform}
+  #doors .door.left{left:0;-webkit-transform-origin:left center;transform-origin:left center;border-right:1px solid rgba(255,255,255,.15)}
+  #doors .door.right{right:0;-webkit-transform-origin:right center;transform-origin:right center;border-left:1px solid rgba(255,255,255,.15)}
   #doors .handle{position:absolute;top:38%;width:6px;height:22%;border-radius:3px;background:rgba(255,255,255,.55)}
   #doors .left .handle{right:14px} #doors .right .handle{left:14px}
-  #doors.open .left{transform:rotateY(-105deg)}
-  #doors.open .right{transform:rotateY(105deg)}
+  #doors.open .left{-webkit-transform:rotateY(-105deg);transform:rotateY(-105deg)}
+  #doors.open .right{-webkit-transform:rotateY(105deg);transform:rotateY(105deg)}
   #doors .glow{position:absolute;inset:0;background:radial-gradient(ellipse at center,rgba(254,243,199,.35),transparent 65%);
-    opacity:0;transition:opacity .4s}
+    opacity:0;transition:opacity .4s;pointer-events:none}
   #doors.open .glow{opacity:1}
-  @media (prefers-reduced-motion:reduce){#doors{display:none}}
   *{box-sizing:border-box}
   input,select,textarea{max-width:100%;min-width:0}
   .row>*{min-width:0}
+  .hdr-actions{display:flex;align-items:center;gap:6px}
   #refresh-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
-    width:44px;height:44px;border-radius:14px;cursor:pointer;display:flex;
+    width:38px;height:38px;border-radius:12px;cursor:pointer;display:flex;
     align-items:center;justify-content:center;padding:0}
+  .hdr-btn{background:var(--ghost-bg);border:1px solid var(--ghost-border);color:var(--text);
+    width:38px;height:38px;border-radius:12px;cursor:pointer;display:flex;
+    align-items:center;justify-content:center;padding:0;font-size:17px;line-height:1}
+  #sound-btn.muted{opacity:.55}
   #doors-open{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);z-index:2;
     background:rgba(15,23,42,.85);border:2px solid rgba(255,255,255,.85);color:#fff;
     border-radius:999px;padding:14px 34px;font-size:18px;font-weight:700;cursor:pointer;
-    box-shadow:0 4px 18px rgba(0,0,0,.45)}
-  #doors.open #doors-open{opacity:0;pointer-events:none;transition:opacity .2s}
+    box-shadow:0 4px 18px rgba(0,0,0,.45);transition:opacity .2s}
+  #doors.open #doors-open{opacity:0;pointer-events:none}
   .magnet{position:absolute;width:54%;max-width:140px;aspect-ratio:1;object-fit:cover;background:#fff;
-    padding:4px 4px 14px;border-radius:3px;box-shadow:0 3px 10px rgba(0,0,0,.45);z-index:1;pointer-events:none}
+    padding:4px 4px 14px;border-radius:3px;box-shadow:0 3px 10px rgba(0,0,0,.45);z-index:1;
+    transform:rotate(var(--rot,0deg));cursor:pointer;pointer-events:auto}
+  #doors.open .magnet,#doors.gone .magnet{pointer-events:none}
+  @keyframes magnetWobble{
+    0%{transform:rotate(var(--rot,0deg))}
+    25%{transform:rotate(calc(var(--rot,0deg) + 5deg)) scale(1.03)}
+    55%{transform:rotate(calc(var(--rot,0deg) - 3.5deg))}
+    80%{transform:rotate(calc(var(--rot,0deg) + 1.5deg))}
+    100%{transform:rotate(var(--rot,0deg))}
+  }
+  .magnet.wobble{animation:magnetWobble .36s cubic-bezier(.25,.8,.25,1) both}
+  @media (prefers-reduced-motion:reduce){
+    #doors .door,#doors .glow,#doors-open,#fridge-light{transition:none;animation:none}
+    #vapor,.freezer-head::after{display:none!important}
+    .magnet.wobble{animation:none}
+  }
   .magnet-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:6px}
   .magnet-slot{position:relative;border:1px dashed var(--ghost-border);border-radius:12px;
     background:var(--ghost-bg);aspect-ratio:1;display:flex;align-items:center;
@@ -547,21 +878,45 @@ PAGE = """<!doctype html>
   #info-tip .it-close{width:26px;height:26px;flex:0 0 26px;padding:0;border-radius:999px;
     background:rgba(255,255,255,.14);color:#fff;border:0;font-size:13px;line-height:1;
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .voice-bar{display:flex;align-items:center;gap:6px;margin-bottom:10px}
+  .voice-bar input{flex:1;min-width:0;font-size:15px;padding:9px 10px;height:40px}
+  .voice-btn{width:40px;height:40px;flex:0 0 40px;padding:0;border-radius:10px;
+    background:var(--soft);color:var(--accent-hi);border:1px solid color-mix(in srgb,var(--accent-hi) 35%,transparent);
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .voice-btn.listening{background:#dc2626;color:#fff;border-color:#dc2626}
+  .voice-fill{flex:0 0 auto;font-size:14px;padding:0 12px;height:40px;white-space:nowrap}
+  #voice-status{font-size:12px;color:var(--muted);margin:-4px 0 8px 2px;display:none}
+  .search-row{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+  .search-row #search{flex:1;margin-bottom:0}
+  .draft-flash{background:color-mix(in srgb,var(--accent) 16%,var(--input))!important;
+    border-color:var(--accent)!important;transition:background .3s ease,border-color .3s ease}
+  @media (prefers-reduced-motion:reduce){.draft-flash{transition:none}}
 </style></head><body>
-<div id="bg"></div><div id="dimmer"></div>
+<div id="bg"></div><div id="dimmer"></div><div id="fridge-light" aria-hidden="true"></div>
+<div id="vapor" aria-hidden="true"><span class="wisp w1"></span><span class="wisp w2"></span><span class="wisp w3"></span></div>
 <div id="doors"><div class="glow"></div><button id="doors-open" onclick="openDoors()">🧊 Open</button><div class="door left"><div class="handle"></div></div><div class="door right"><div class="handle"></div></div></div>
-<header style="display:flex;justify-content:space-between;align-items:center">
-<h1>🧊 Fridge Tracker</h1>
-<div style="display:flex;flex-direction:column;align-items:center;gap:2px">
+<header style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+<h1 style="white-space:nowrap;font-size:20px">🧊 My Fridge</h1>
+<div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px">
+<div class="hdr-actions">
+<button id="sound-btn" class="hdr-btn" type="button" onclick="toggleSound()" aria-label="Mute sound effects" title="Sound">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
+</button>
+<button id="close-door-btn" class="hdr-btn" type="button" onclick="closeDoors()" aria-label="Close fridge" title="Close fridge">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg>
+</button>
 <button id="refresh-btn" onclick="refreshPage(this)" aria-label="Refresh" title="Refresh">
-<svg id="refresh-icon" width="24" height="24" viewBox="0 0 24 24" fill="none"
+<svg id="refresh-icon" width="20" height="20" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
 </button>
+</div>
 <span id="last-updated" style="font-size:10px;opacity:.85;white-space:nowrap;line-height:1"></span></div></header>
 <main>
   <div class="tabs">
-    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico">🧊</span><span class="t-label">Inventory (<span id="itemcount">0</span>)</span></button>
+    <button id="tab-inv" class="on" onclick="show('inv')"><span class="t-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="5" y1="10" x2="19" y2="10"/><line x1="15.5" y1="5.5" x2="15.5" y2="7.5"/><line x1="15.5" y1="13" x2="15.5" y2="16.5"/></svg></span><span class="t-label">Inventory (<span id="itemcount">0</span>)</span></button>
     <button id="tab-add" onclick="show('add')"><span class="t-ico">＋</span>Add</button>
     <button id="tab-shop" onclick="show('shop')"><span class="t-ico">🛒</span><span class="t-label">Shop (<span id="shopcount">0</span>)</span></button>
     <button id="tab-set" onclick="show('set')"><span class="t-ico">⚙️</span>Settings</button>
@@ -582,6 +937,15 @@ PAGE = """<!doctype html>
     </div>
   </div>
   <div class="card">
+    <div class="voice-bar">
+      <button type="button" id="voice-mic-btn" class="voice-btn" onclick="startVoiceDraft()" aria-label="Voice dictation" title="Voice dictation">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+      </button>
+      <input id="voice-draft" maxlength="300" placeholder="Voice / quick draft: 2 packs chicken in freezer expires in 10d" autocomplete="off" enterkeyhint="go" onkeydown="if(event.key==='Enter'){event.preventDefault();fillFromVoice();}">
+      <button type="button" id="voice-fill-btn" class="ghost voice-fill" onclick="fillFromVoice()">Fill</button>
+      <button type="button" class="info-btn" data-tip="voiceDraft" aria-label="Info: Voice draft">i</button>
+    </div>
+    <div id="voice-status" aria-live="polite"></div>
     <div class="row">
       <input id="name" style="flex:1 0 100%" placeholder="Item name — try: 2 lb ground beef" autocomplete="off" enterkeyhint="done" onblur="autoParseName()">
     </div>
@@ -687,7 +1051,12 @@ PAGE = """<!doctype html>
   </div>
   </div>
   <div id="sub-items">
-  <input id="search" placeholder="Search items…" oninput="debouncedRender()">
+  <div class="search-row">
+    <input id="search" placeholder="Search items…" oninput="debouncedRender()">
+    <button type="button" id="quick-voice-btn" class="voice-btn" onclick="openVoiceAdd()" aria-label="Voice quick-add" title="Voice quick-add">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+    </button>
+  </div>
   <div class="row" style="margin:8px 0">
     <select id="filter-loc" onchange="render()" aria-label="Filter by location">
       <option value="">All locations</option><option>Fridge</option>
@@ -879,6 +1248,7 @@ const TIPS={
   iconPhoto:['📷 Click to add Icon photo','Attach a custom thumbnail photo from your phone for this item without running AI label scanning.'],
   savePreset:['★ Save as quick-add','Saves the current name, quantity, unit, location, and expiry days as a one-tap chip under ⚡ Quick-add.'],
   quickAdd:['⚡ Quick-add','One-tap shortcuts for groceries you buy often. Tap a chip to fill the form, or × to delete it.'],
+  voiceDraft:['🎙️ Voice / Quick Draft','Speak or type a full phrase (e.g. “2 packs chicken in freezer expires in 10 days”) and tap Fill. Pre-fills the form for your review without auto-saving.'],
   receipt:['🧾 Import receipt','Scan a receipt photo or paste text to import multiple items at once. You can review and edit every line before adding.'],
   cook:['🍳 Cook from what we have','Suggests meal ideas using your current inventory, prioritizing items expiring soon.'],
   genIcon:['🎨 Icon','Generates a clean AI flat icon for this item (cached and reused across matching items; counts toward the daily AI cap).'],
@@ -929,6 +1299,7 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape' && infoKey) hideInf
 function showSub(k){ show(k==='add'?'add':'inv'); }
 function show(v){
   hideInfo();
+  stopVoiceRec();
   const view=(v==='add')?'inv':v;
   for(const k of ['inv','shop','set']){
     document.getElementById('view-'+k).style.display=view===k?'':'none';
@@ -1144,8 +1515,10 @@ async function need(id){
 async function bought(id){
   const i=shopping.find(x=>x.id===id);
   if(i && !confirm('Mark '+i.name+' as bought and add it to inventory?')) return;
+  haptic(10);
   const r=await fetch('/api/shopping/'+id+'/bought',{method:'POST'});
   const d=await r.json().catch(()=>({}));
+  if(r.ok&&d.id) lastAddedId=d.id;
   loadShop(); load();
   if(r.ok) showToast('✅ Bought '+d.name+' ('+d.qty+(d.unit?' '+d.unit:'')+') → '+d.location+
     (d.expiry?', expires '+d.expiry:''));
@@ -1212,6 +1585,116 @@ const MAGNET_POS=[
   ['left',12,30,2],  ['right',12,30,-3],
   ['left',18,64,3],  ['right',18,64,-2]
 ];
+let audioCtx=null;
+function soundEnabled(){
+  try{ return localStorage.getItem('fridge-sound')!=='0'; }catch(e){ return true; }
+}
+const SND_ON='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>';
+const SND_OFF='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+function syncSoundBtn(){
+  const b=document.getElementById('sound-btn'); if(!b) return;
+  const on=soundEnabled();
+  b.innerHTML=on?SND_ON:SND_OFF;
+  b.classList.toggle('muted',!on);
+  b.setAttribute('aria-pressed',String(on));
+  b.setAttribute('aria-label',on?'Mute sound effects':'Unmute sound effects');
+}
+function toggleSound(){
+  const next=!soundEnabled();
+  try{ localStorage.setItem('fridge-sound',next?'1':'0'); }catch(e){}
+  syncSoundBtn();
+  if(next) playDoorSound('tap');
+}
+function getAudioCtx(){
+  try{
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return null;
+    if(!audioCtx) audioCtx=new AC();
+    if(audioCtx.state==='suspended') audioCtx.resume().catch(()=>{});
+    return audioCtx;
+  }catch(e){ return null; }
+}
+function playDoorSound(kind){
+  if(!soundEnabled()) return;
+  const ctx=getAudioCtx(); if(!ctx) return;
+  try{
+    const now=ctx.currentTime;
+    if(kind==='open'){
+      const len=Math.floor(ctx.sampleRate*0.13);
+      const buf=ctx.createBuffer(1,len,ctx.sampleRate);
+      const data=buf.getChannelData(0);
+      for(let i=0;i<len;i++) data[i]=(Math.random()*2-1)*(1-i/len);
+      const src=ctx.createBufferSource(); src.buffer=buf;
+      const flt=ctx.createBiquadFilter(); flt.type='bandpass';
+      flt.frequency.setValueAtTime(950,now);
+      flt.frequency.exponentialRampToValueAtTime(380,now+0.12);
+      flt.Q.value=1.8;
+      const g=ctx.createGain();
+      g.gain.setValueAtTime(0.001,now);
+      g.gain.linearRampToValueAtTime(0.11,now+0.02);
+      g.gain.exponentialRampToValueAtTime(0.001,now+0.13);
+      src.connect(flt); flt.connect(g); g.connect(ctx.destination);
+      src.start(now); src.stop(now+0.13);
+      const osc=ctx.createOscillator(); osc.type='sine';
+      osc.frequency.setValueAtTime(145,now);
+      osc.frequency.exponentialRampToValueAtTime(88,now+0.07);
+      const og=ctx.createGain();
+      og.gain.setValueAtTime(0.06,now);
+      og.gain.exponentialRampToValueAtTime(0.001,now+0.075);
+      osc.connect(og); og.connect(ctx.destination);
+      osc.start(now); osc.stop(now+0.08);
+    }else if(kind==='close'){
+      const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const t=now+(reduce?0.01:0.46);
+      const osc=ctx.createOscillator(); osc.type='sine';
+      osc.frequency.setValueAtTime(112,t);
+      osc.frequency.exponentialRampToValueAtTime(44,t+0.12);
+      const og=ctx.createGain();
+      og.gain.setValueAtTime(0.001,t);
+      og.gain.linearRampToValueAtTime(0.18,t+0.012);
+      og.gain.exponentialRampToValueAtTime(0.001,t+0.13);
+      osc.connect(og); og.connect(ctx.destination);
+      osc.start(t); osc.stop(t+0.14);
+      const len=Math.floor(ctx.sampleRate*0.032);
+      const buf=ctx.createBuffer(1,len,ctx.sampleRate);
+      const data=buf.getChannelData(0);
+      for(let i=0;i<len;i++) data[i]=(Math.random()*2-1)*(1-i/len);
+      const src=ctx.createBufferSource(); src.buffer=buf;
+      const flt=ctx.createBiquadFilter(); flt.type='lowpass'; flt.frequency.value=620;
+      const g=ctx.createGain();
+      g.gain.setValueAtTime(0.09,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.032);
+      src.connect(flt); flt.connect(g); g.connect(ctx.destination);
+      src.start(t); src.stop(t+0.035);
+    }else if(kind==='tap'){
+      const osc=ctx.createOscillator(); osc.type='triangle';
+      osc.frequency.setValueAtTime(520,now);
+      osc.frequency.exponentialRampToValueAtTime(240,now+0.035);
+      const g=ctx.createGain();
+      g.gain.setValueAtTime(0.05,now);
+      g.gain.exponentialRampToValueAtTime(0.001,now+0.04);
+      osc.connect(g); g.connect(ctx.destination);
+      osc.start(now); osc.stop(now+0.045);
+    }
+  }catch(e){}
+}
+function haptic(ms){
+  try{ if(navigator.vibrate) navigator.vibrate(ms||10); }catch(e){}
+}
+syncSoundBtn();
+function wobbleOne(img){
+  if(!img||matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  img.classList.remove('wobble');
+  void img.offsetWidth;
+  img.classList.add('wobble');
+  const clear=()=>img.classList.remove('wobble');
+  img.addEventListener('animationend',clear,{once:true});
+  setTimeout(clear,420);
+}
+function wobbleMagnets(){
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.querySelectorAll('#doors .magnet').forEach(wobbleOne);
+}
 function renderMagnets(list){
   document.querySelectorAll('#doors .magnet').forEach(m=>m.remove());
   const leftDoor=document.querySelector('#doors .door.left');
@@ -1224,7 +1707,8 @@ function renderMagnets(list){
       img.className='magnet'; img.src=`/magnet/${m.slot}?v=${m.v}`;
       img.alt=''; img.decoding='async';
       img.style[pos[0]]=pos[1]+'%'; img.style.top=pos[2]+'%';
-      img.style.transform=`rotate(${pos[3]}deg)`;
+      img.style.setProperty('--rot',pos[3]+'deg');
+      img.onclick=e=>{e.stopPropagation();wobbleOne(img);playDoorSound('tap');haptic(6);};
       door.appendChild(img);
     });
   }
@@ -1255,15 +1739,82 @@ async function deleteMagnet(slot){
   if(r.ok){await loadSettings(); showToast('Magnet #'+(slot+1)+' removed');}
   else showToast('⚠️ Could not remove magnet');
 }
+let doorTimer=null, wobbleTimer=null, vaporTimer=null, frostTimer=null, doorsInit=false, lastAddedId=null;
+function triggerVapor(){
+  const v=document.getElementById('vapor');
+  if(!v||matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  clearTimeout(vaporTimer);
+  v.classList.remove('puff');
+  void v.offsetWidth;
+  v.classList.add('puff');
+  vaporTimer=setTimeout(()=>v.classList.remove('puff'),840);
+}
+function triggerFrostSheen(){
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  clearTimeout(frostTimer);
+  const el=document.querySelector('.freezer-head');
+  if(!el) return;
+  el.classList.remove('frost-sheen');
+  void el.offsetWidth;
+  el.classList.add('frost-sheen');
+  frostTimer=setTimeout(()=>el.classList.remove('frost-sheen'),720);
+}
 function openDoors(){
-  document.documentElement.classList.remove('doors-wait');
+  document.documentElement.classList.remove('doors-wait','no-doors');
   const d=document.getElementById('doors');
+  const light=document.getElementById('fridge-light');
+  clearTimeout(doorTimer); clearTimeout(wobbleTimer);
+  playDoorSound('open');
+  if(light) light.classList.add('on');
   if(!d){ endSplash(); return; }
+  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(reduce){
+    d.classList.remove('animating');
+    d.classList.add('open','gone');
+    endSplash();
+    return;
+  }
+  wobbleMagnets();
+  d.classList.remove('gone');
+  d.classList.add('animating','open');
+  triggerVapor();
+  setTimeout(triggerFrostSheen,220);
+  doorTimer=setTimeout(()=>{
+    d.classList.remove('animating');
+    d.classList.add('gone');
+    endSplash();
+  },580);
+}
+function closeDoors(){
+  hideInfo();
+  document.documentElement.classList.remove('no-doors');
+  const d=document.getElementById('doors'); if(!d) return;
+  const light=document.getElementById('fridge-light');
+  const v=document.getElementById('vapor');
+  clearTimeout(doorTimer); clearTimeout(wobbleTimer); clearTimeout(vaporTimer);
+  if(v) v.classList.remove('puff');
+  if(light) light.classList.remove('on');
+  playDoorSound('close');
+  haptic(10);
+  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(reduce){
+    d.classList.remove('animating','open','gone');
+    return;
+  }
+  d.classList.remove('animating');
   d.classList.add('open');
-  setTimeout(()=>{ if(d.parentNode) d.remove(); endSplash(); },650);
+  d.classList.remove('gone');
+  void d.offsetWidth;
+  d.classList.add('animating');
+  d.classList.remove('open');
+  wobbleTimer=setTimeout(wobbleMagnets,500);
+  doorTimer=setTimeout(()=>d.classList.remove('animating'),580);
 }
 function maybeOpenDoors(){
+  if(doorsInit) return;
+  doorsInit=true;
   const d=document.getElementById('doors');
+  const light=document.getElementById('fridge-light');
   if(!d){ document.documentElement.classList.remove('doors-wait'); return; }
   let play=true;
   try{
@@ -1273,9 +1824,11 @@ function maybeOpenDoors(){
   }catch(e){}
   if(!play || matchMedia('(prefers-reduced-motion: reduce)').matches){
     document.documentElement.classList.remove('doors-wait');
-    d.remove(); endSplash(); return;
+    d.classList.add('open','gone');
+    if(light) light.classList.add('on');
+    endSplash(); return;
   }
-  d.style.pointerEvents='auto';
+  d.classList.remove('open','gone');
 }
 let splashDone=false;
 function endSplash(){
@@ -1435,7 +1988,7 @@ function render(){
   const rest=shown.filter(i=>!locOrder.includes(i.location));
   if(rest.length) groups.push('Other');
   const rowHtml=i=>`
-    <div class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}" onclick="this.classList.toggle('open')">
+    <div data-item-id="${i.id}" class="item${i.kind==='cooked'?' cooked':i.kind==='household'?' household':''}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?' expired-item':''}${i.id===lastAddedId?' item-enter':''}" onclick="this.classList.toggle('open')">
       ${itemIcon(i)}
       <div class="grow"><div class="name">${esc(i.name)}${daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0?'<span class="dead-badge">☠️ EXPIRED</span>':''}${i.kind==='cooked'?'<span class="cooked-badge">🍲 leftover</span>':i.kind==='household'?'<span class="household-badge">🧴 household</span>':''}</div>
       <div class="meta">${expiryHtml(i.expiry)||'&nbsp;'}</div></div>
@@ -1456,12 +2009,13 @@ function render(){
   el.innerHTML=groups.map(loc=>{
     const rows=loc==='Other'?rest:shown.filter(i=>i.location===loc);
     const open=!collapsed[loc];
-    return `<button class="expand-head" aria-expanded="${open}"
+    return `<button class="expand-head${loc==='Freezer'?' freezer-head':''}" aria-expanded="${open}"
       onclick="toggleCat('${loc}')" style="font-size:16px;margin-top:12px">
       <span>${locIcon[loc]||'📦'} ${loc} (${rows.length})</span>
       <span class="chevron">▶</span></button>`+
       (open?rows.map(rowHtml).join(''):'');
   }).join('');
+  lastAddedId=null;
 }
 function edit(id){
   const i=items.find(x=>x.id===id); if(!i) return;
@@ -1488,6 +2042,8 @@ function cancelEdit(){
   setUnit('');
   document.getElementById('expiry').value='';
   syncExpiryState();
+  const vd=document.getElementById('voice-draft'); if(vd) vd.value='';
+  setVoiceStatus('');
   document.getElementById('kind').value='raw';
   document.getElementById('addbtn').textContent='Add';
   document.getElementById('canceledit').style.display='none';
@@ -1531,6 +2087,8 @@ async function add(){
       body:JSON.stringify(payload)});
     const d=await r.json().catch(()=>({}));
     itemId=d.id;
+    if(itemId) lastAddedId=itemId;
+    haptic(10);
   }
   if(pendingPhoto&&itemId){
     await fetch('/api/items/'+itemId+'/photo',{method:'POST',
@@ -1544,6 +2102,8 @@ async function add(){
   setUnit('');
   document.getElementById('expiry').value='';
   syncExpiryState();
+  const vd=document.getElementById('voice-draft'); if(vd) vd.value='';
+  setVoiceStatus('');
   await load();
   showToast('✅ Added '+name+' ('+payload.qty+(payload.unit?' '+payload.unit:'')+
     ') to '+payload.location);
@@ -1556,10 +2116,19 @@ function showToast(msg){
   clearTimeout(undoTimer);
   undoTimer=setTimeout(()=>{t.style.display='none';},3000);
 }
+async function animateLeave(id){
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const row=document.querySelector(`.item[data-item-id="${id}"]`);
+  if(!row) return;
+  row.classList.add('item-leave');
+  await new Promise(r=>setTimeout(r,170));
+}
 async function bump(id,delta){
   const i=items.find(x=>x.id===id);
   if(i&&delta<0&&i.qty+delta<=0){
     if(confirm(i.name+' is down to 0. Delete it from the list?')){
+      haptic(10);
+      await animateLeave(id);
       await fetch('/api/items/'+id+'?reason=zero',{method:'DELETE'});
       await load();
       showUndo(i);
@@ -1592,6 +2161,8 @@ async function doUndo(){
 async function tossExpired(id){
   const i=items.find(x=>x.id===id); if(!i) return;
   if(!confirm('Delete '+i.name+' as expired? It will be saved in consumption history as wasted for later analysis.')) return;
+  haptic(10);
+  await animateLeave(id);
   await fetch('/api/items/'+id+'?reason=expired',{method:'DELETE'});
   await load();
   showToast('☠️ '+i.name+' recorded as expired/wasted.');
@@ -1606,6 +2177,8 @@ async function genIcon(id,btn){
 }
 async function used(id){
   const i=items.find(x=>x.id===id);
+  haptic(10);
+  await animateLeave(id);
   await fetch('/api/items/'+id,{method:'DELETE'});
   await load();
   if(i) showUndo(i);
@@ -1692,6 +2265,115 @@ function autoParseName(){
   if(r.qty!==null) document.getElementById('qty').value=r.qty;
   if(r.unit) setUnit(r.unit);
   if(r.expiryDays!==null) setExpiry(r.expiryDays);
+}
+let _voiceRec=null, _voiceFlashTimer=null;
+function setVoiceStatus(msg){
+  const el=document.getElementById('voice-status'); if(!el) return;
+  el.textContent=msg||'';
+  el.style.display=msg?'block':'none';
+}
+function stopVoiceRec(){
+  const btn=document.getElementById('voice-mic-btn');
+  if(btn) btn.classList.remove('listening');
+  if(_voiceRec){
+    try{ _voiceRec.onresult=null; _voiceRec.onerror=null; _voiceRec.onend=null; _voiceRec.stop(); }catch(e){}
+    _voiceRec=null;
+  }
+}
+function openVoiceAdd(){
+  show('add');
+  setTimeout(startVoiceDraft,60);
+}
+function startVoiceDraft(){
+  const inp=document.getElementById('voice-draft');
+  const btn=document.getElementById('voice-mic-btn');
+  if(!inp) return;
+  if(_voiceRec){ stopVoiceRec(); setVoiceStatus(''); return; }
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR || !window.isSecureContext){
+    inp.focus();
+    setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+    return;
+  }
+  try{
+    const rec=new SR();
+    rec.lang=navigator.language||'en-US';
+    rec.interimResults=true;
+    rec.continuous=false;
+    rec.maxAlternatives=1;
+    let finalText='';
+    _voiceRec=rec;
+    if(btn) btn.classList.add('listening');
+    setVoiceStatus('Listening… speak your item');
+    rec.onresult=e=>{
+      let interim='';
+      for(let i=e.resultIndex;i<e.results.length;i++){
+        const tr=e.results[i][0].transcript;
+        if(e.results[i].isFinal) finalText+=tr;
+        else interim+=tr;
+      }
+      inp.value=(finalText||interim).trim();
+    };
+    rec.onerror=()=>{
+      stopVoiceRec();
+      inp.focus();
+      setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+    };
+    rec.onend=()=>{
+      stopVoiceRec();
+      const txt=(finalText||inp.value||'').trim();
+      if(txt){ inp.value=txt; fillFromVoice(); }
+      else setVoiceStatus('');
+    };
+    rec.start();
+  }catch(e){
+    stopVoiceRec();
+    inp.focus();
+    setVoiceStatus("Tap your keyboard's mic key to dictate, then tap Fill");
+  }
+}
+async function fillFromVoice(){
+  const inp=document.getElementById('voice-draft');
+  const btn=document.getElementById('voice-fill-btn');
+  if(!inp) return;
+  const text=inp.value.trim();
+  if(!text){ inp.focus(); setVoiceStatus('Type or dictate an item first'); return; }
+  if(btn) btn.disabled=true;
+  setVoiceStatus('Parsing draft…');
+  try{
+    const r=await fetch('/api/parse-item',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text,today:localDateStr(new Date())})});
+    if(r.status===401){ location.reload(); return; }
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){ setVoiceStatus(d.error||'Could not parse draft'); return; }
+    const filled=[];
+    const nameEl=document.getElementById('name');
+    const qtyEl=document.getElementById('qty');
+    const unitEl=document.getElementById('unit');
+    const locEl=document.getElementById('location');
+    const expEl=document.getElementById('expiry');
+    if(d.name){ nameEl.value=d.name; filled.push(nameEl); }
+    if(d.qty!==undefined&&d.qty!==null){ qtyEl.value=d.qty; filled.push(qtyEl); }
+    if(d.unit){ setUnit(d.unit); filled.push(unitEl); }
+    else setUnit('');
+    if(d.location&&['Fridge','Freezer','Door','Pantry','Counter','Cabinet','Bathroom','Household'].includes(d.location)){
+      locEl.value=d.location; filled.push(locEl);
+    }
+    expEl.value=d.expiry||'';
+    syncExpiryState();
+    if(d.expiry) filled.push(expEl);
+    clearTimeout(_voiceFlashTimer);
+    document.querySelectorAll('.draft-flash').forEach(x=>x.classList.remove('draft-flash'));
+    filled.forEach(x=>x.classList.add('draft-flash'));
+    _voiceFlashTimer=setTimeout(()=>filled.forEach(x=>x.classList.remove('draft-flash')),1000);
+    setVoiceStatus('Draft filled — review & tap Add ✓');
+    haptic(10);
+  }catch(e){
+    setVoiceStatus('Parse failed: '+e.message);
+  }finally{
+    if(btn) btn.disabled=false;
+  }
 }
 let receiptItems=[];
 function renderCookPick(){
@@ -3680,6 +4362,25 @@ class Handler(BaseHTTPRequestHandler):
                              (int(time.time()), item_id))
                 conn.commit()
             return self._json({"ok": True})
+        if path == "/api/parse-item":
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            raw_text = d.get("text")
+            if not isinstance(raw_text, str):
+                return self._json({"error": "text required"}, 400)
+            if len(raw_text) > 300:
+                return self._json({"error": "text must be 300 characters or fewer"}, 400)
+            if not raw_text.strip():
+                return self._json({"error": "text required"}, 400)
+            today_obj = None
+            raw_today = str(d.get("today") or "").strip()[:10]
+            if raw_today:
+                try:
+                    today_obj = date.fromisoformat(raw_today)
+                except ValueError:
+                    today_obj = None
+            return self._json(parse_spoken_item(raw_text, today=today_obj))
         if path == "/api/item-scan":
             if not self._scan_allowed():
                 return self._json({"error": "Too many scans. Wait a few minutes."}, 429)

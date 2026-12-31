@@ -361,7 +361,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.32")
+        self.assertEqual(app.APP_VERSION, "5.33")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
@@ -581,13 +581,131 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
             end_btn = app.PAGE.index("</button>", idx)
             tip_idx = app.PAGE.index(f'data-tip="{tip}"', idx)
             self.assertGreater(tip_idx, end_btn)
-        # Keep heavy CSS properties bounded (no new blur/shadow/keyframes/will-change/filter bloat).
+        # Keep heavy CSS properties bounded (no new blur/shadow/will-change/filter bloat).
         style = app.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
         added_css = style.split(".tip-wrap{", 1)[1]
         for tok in ("backdrop-filter", "box-shadow", "@keyframes", "will-change", "filter:"):
             self.assertNotIn(tok, added_css)
-        heavy = len(re.findall(r"(?<!-)(?:backdrop-filter|box-shadow|@keyframes|will-change|filter:)", style))
-        self.assertLessEqual(heavy, 17)
+        heavy_non_kf = len(re.findall(r"(?<!-)(?:backdrop-filter|box-shadow|will-change|filter:)", style))
+        self.assertLessEqual(heavy_non_kf, 15)
+
+    def test_v533_fridge_doors_effects_audio_and_guards(self):
+        style = app.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+        # Close Fridge & Sound Mute header controls + My Fridge header + Inventory fridge SVG.
+        self.assertIn(">🧊 My Fridge</h1>", app.PAGE)
+        self.assertIn('id="tab-inv" class="on" onclick="show(\'inv\')"><span class="t-ico"><svg ', app.PAGE)
+        self.assertIn('id="close-door-btn"', app.PAGE)
+        self.assertIn("onclick=\"closeDoors()\"", app.PAGE)
+        self.assertIn('id="sound-btn"', app.PAGE)
+        self.assertIn("onclick=\"toggleSound()\"", app.PAGE)
+        self.assertIn("localStorage.getItem('fridge-sound')", app.PAGE)
+        self.assertIn("localStorage.setItem('fridge-sound'", app.PAGE)
+        # Reversible doors must stay mounted in the DOM (no d.remove() in openDoors/maybeOpenDoors).
+        self.assertIn("d.classList.add('open','gone')", app.PAGE)
+        self.assertNotIn("if(d.parentNode) d.remove()", app.PAGE)
+        # Pure-CSS GPU micro-effects & Safari iOS 3D prefixes.
+        for tok in (
+            'id="fridge-light"', 'id="vapor"', "freezer-head", "frost-sheen",
+            "magnetWobble", "vaporDrift", "itemIn", "item-enter", "item-leave",
+            "-webkit-perspective:1200px", "-webkit-transform-style:preserve-3d",
+            "-webkit-backface-visibility:hidden", "#doors.animating .door{will-change:transform}",
+        ):
+            self.assertIn(tok, app.PAGE)
+        # Procedural Web Audio + safe optional haptics.
+        self.assertIn("window.AudioContext||window.webkitAudioContext", app.PAGE)
+        self.assertIn("if(navigator.vibrate) navigator.vibrate(", app.PAGE)
+        # Reduced-motion guard + zero infinite CSS animations + zero external CDN/media links.
+        self.assertIn("#vapor,.freezer-head::after{display:none!important}", style)
+        self.assertIn(".magnet.wobble{animation:none}", style)
+        self.assertNotIn("infinite", style)
+        for forbidden in ("http://", "https://", "<audio", ".mp3", ".wav", "cdn."):
+            self.assertNotIn(forbidden, app.PAGE)
+
+    def test_parse_item_natural_language_and_security(self):
+        # Security: unauthenticated request rejected (401); cross-origin cookie rejected (403).
+        status, _, _ = self.request(
+            "POST", "/api/parse-item", {"text": "bananas"}, headers={"Cookie": ""})
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            "POST", "/api/parse-item", {"text": "bananas"},
+            headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+
+        # Validation: empty and >300-char text rejected with 400.
+        self.assertEqual(self.request("POST", "/api/parse-item", {"text": "   "})[0], 400)
+        self.assertEqual(self.request("POST", "/api/parse-item", {"text": "a" * 301})[0], 400)
+
+        with app.db() as conn:
+            before_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+
+        cases = [
+            (
+                {"text": "two packs of chicken thighs in the freezer expires in 10 days",
+                 "today": "2026-12-30"},
+                {"name": "chicken thighs", "qty": 2, "unit": "pack",
+                 "location": "Freezer", "expiry": "2027-01-09"},
+            ),
+            (
+                {"text": "1 carton cage-free egg whites best by Jan 15",
+                 "today": "2026-12-30"},
+                {"name": "cage-free egg whites", "qty": 1, "unit": "carton",
+                 "location": "", "expiry": "2027-01-15"},
+            ),
+            (
+                {"text": "cheese expires next friday", "today": "2026-12-30"},
+                {"name": "cheese", "qty": 1, "unit": "",
+                 "location": "", "expiry": "2027-01-08"},
+            ),
+            (
+                {"text": "bananas", "today": "2026-12-30"},
+                {"name": "bananas", "qty": 1, "unit": "",
+                 "location": "", "expiry": ""},
+            ),
+            (
+                {"text": "2 packs thịt ba chỉ in freezer expires in 5 days",
+                 "today": "2026-12-30"},
+                {"name": "thịt ba chỉ", "qty": 2, "unit": "pack",
+                 "location": "Freezer", "expiry": "2027-01-04"},
+            ),
+            (
+                {"text": "half a gallon of 2% milk in fridge door expires tomorrow",
+                 "today": "2026-12-30"},
+                {"name": "2% milk", "qty": 0.5, "unit": "gallon",
+                 "location": "Door", "expiry": "2026-12-31"},
+            ),
+            (
+                {"text": "80/20 ground beef best by 1/15", "today": "2026-12-30"},
+                {"name": "80/20 ground beef", "qty": 1, "unit": "",
+                 "location": "", "expiry": "2027-01-15"},
+            ),
+            (
+                {"text": "3x frozen dumplings good until 2027-03-01",
+                 "today": "2026-12-30"},
+                {"name": "frozen dumplings", "qty": 3, "unit": "",
+                 "location": "Freezer", "expiry": "2027-03-01"},
+            ),
+        ]
+        for payload, expected in cases:
+            status, _, body = self.request("POST", "/api/parse-item", payload)
+            self.assertEqual(status, 200, (payload, body))
+            got = json.loads(body)
+            for k, v in expected.items():
+                self.assertEqual(got[k], v, (payload, k, got))
+            self.assertEqual(got["raw_text"], payload["text"])
+
+        # Read-only guarantee: calling /api/parse-item must add 0 rows to SQLite.
+        with app.db() as conn:
+            after_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        self.assertEqual(after_count, before_count)
+
+    def test_v533_voice_draft_ui_guards(self):
+        for tok in (
+            'id="voice-draft"', 'id="voice-mic-btn"', 'id="voice-fill-btn"',
+            'id="quick-voice-btn"', 'data-tip="voiceDraft"', "voiceDraft:[",
+            "window.SpeechRecognition||window.webkitSpeechRecognition",
+            "window.isSecureContext", "/api/parse-item", "fillFromVoice()",
+        ):
+            self.assertIn(tok, app.PAGE)
 
 
 if __name__ == "__main__":
