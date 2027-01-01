@@ -39,8 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "5.38"
-APP_UPDATED = "2026-12-31 14:48 PST"
+APP_VERSION = "5.39"
+APP_UPDATED = "2027-01-01 14:30 PST"
 DB = os.path.join(HERE, "fridge.db")
 PORT = int(os.environ.get("FRIDGE_PORT", "8080"))
 BIND = os.environ.get("FRIDGE_BIND", "0.0.0.0")
@@ -59,6 +59,8 @@ _vosk_lock = threading.Lock()
 _vosk_model_obj = None
 _scan_attempts = {}
 _scan_lock = threading.Lock()
+_ai_attempts = {}
+_ai_lock = threading.Lock()
 _db_ready = False
 _db_lock = threading.Lock()
 
@@ -632,7 +634,8 @@ def _init_db():
             item_id INTEGER,
             planned_qty REAL NOT NULL DEFAULT 0,
             target_date TEXT NOT NULL DEFAULT '',
-            item_ids_json TEXT NOT NULL DEFAULT '[]'
+            item_ids_json TEXT NOT NULL DEFAULT '[]',
+            item_qtys_json TEXT NOT NULL DEFAULT '{}'
         )"""
     )
     cpcols = [r[1] for r in conn.execute("PRAGMA table_info(cook_plan)")]
@@ -644,6 +647,8 @@ def _init_db():
         conn.execute("ALTER TABLE cook_plan ADD COLUMN target_date TEXT NOT NULL DEFAULT ''")
     if "item_ids_json" not in cpcols:
         conn.execute("ALTER TABLE cook_plan ADD COLUMN item_ids_json TEXT NOT NULL DEFAULT '[]'")
+    if "item_qtys_json" not in cpcols:
+        conn.execute("ALTER TABLE cook_plan ADD COLUMN item_qtys_json TEXT NOT NULL DEFAULT '{}'")
     if conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0] == 0:
         conn.executemany(
             "INSERT OR IGNORE INTO presets (name, qty, unit, location, expiry_days) VALUES (?,?,?,?,?)",
@@ -981,6 +986,65 @@ def _local_cook_plan_assist(inv_rows, prompt_text, cur):
     }
 
 
+def _cp_item_qtys(row):
+    qtys = {}
+    if row is None:
+        return qtys
+    keys = row.keys()
+    if "item_qtys_json" in keys:
+        try:
+            raw = json.loads(row["item_qtys_json"] or "{}")
+        except Exception:
+            raw = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    ik = int(k)
+                    fv = round(float(v), 6)
+                    if fv > 0:
+                        qtys[ik] = fv
+                except (TypeError, ValueError):
+                    pass
+    if not qtys and "item_id" in keys and row["item_id"] is not None:
+        try:
+            pq = round(float(row["planned_qty"] or 0), 6)
+            if pq > 0:
+                qtys[int(row["item_id"])] = pq
+        except (TypeError, ValueError):
+            pass
+    return qtys
+
+
+def _deduct_or_release_cp_items(conn, cp, cooked):
+    for iid, pq in _cp_item_qtys(cp).items():
+        if pq <= 0:
+            continue
+        it = conn.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+        if not it:
+            continue
+        cur_q = float(it["qty"] or 0)
+        new_p = round(max(0.0, float(it["planned_qty"] or 0) - pq), 6)
+        if cooked:
+            new_q = round(max(0.0, cur_q - pq), 6)
+            if new_q <= 0:
+                today = _today().isoformat()
+                wasted = 1 if (it["expiry"] and it["expiry"] < today) else 0
+                conn.execute(
+                    "INSERT INTO history (name, qty, unit, location, expiry, added,"
+                    " removed, reason, wasted, canonical, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (it["name"], cur_q, it["unit"], it["location"],
+                     it["expiry"], it["added"], today, "used_up", wasted,
+                     it["canonical"] if "canonical" in it.keys() else "",
+                     it["kind"] if "kind" in it.keys() and it["kind"] == "cooked" else "raw"))
+                conn.execute("DELETE FROM items WHERE id=?", (it["id"],))
+            else:
+                conn.execute(
+                    "UPDATE items SET qty=?, planned_qty=MIN(?, ?) WHERE id=?",
+                    (new_q, new_p, new_q, it["id"]))
+        else:
+            conn.execute("UPDATE items SET planned_qty=? WHERE id=?", (new_p, it["id"]))
+
+
 def _serialize_cook_plan(row):
     try:
         uses = json.loads(row["uses_json"] or "[]")
@@ -1025,6 +1089,7 @@ def _serialize_cook_plan(row):
         "created": row["created"] or "",
         "item_id": legacy_id,
         "planned_qty": float(row["planned_qty"] or 0) if "planned_qty" in row.keys() else 0.0,
+        "item_qtys": {str(k): v for k, v in _cp_item_qtys(row).items()},
     }
 
 
@@ -1340,12 +1405,22 @@ PAGE = """<!doctype html>
     font-size:13px;background:#e0f2fe;color:#075985}
   .exp-pill.soon{background:#ffedd5;color:#c2410c}
   .exp-pill.expired{background:#fee2e2;color:#b91c1c}
-  .date-wrap{position:relative;width:100%}
-  .date-wrap input[type="date"]{width:100%;height:46px;font-weight:500}
-  .date-wrap .date-ph{position:absolute;left:12px;top:50%;transform:translateY(-50%);
-    color:var(--muted);font-size:15px;pointer-events:none;transition:opacity .12s}
-  .date-wrap.has-val .date-ph,.date-wrap:focus-within .date-ph{opacity:0}
-  .date-wrap:not(.has-val):not(:focus-within) input[type="date"]{color:transparent}
+  .date-input-wrap{position:relative;width:100%;max-width:100%;height:46px;box-sizing:border-box;
+    overflow:hidden;border-radius:10px;border:1px solid #cbd5e1;background:var(--input)}
+  :root[data-theme="dark"] .date-input-wrap{border-color:var(--border)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .date-input-wrap{border-color:var(--border)}}
+  .cp-field .date-input-wrap{border-radius:12px;border-color:var(--ghost-border)}
+  .ie-field .date-input-wrap{border-color:var(--ghost-border)}
+  .date-input-wrap input[type="date"]{-webkit-appearance:none;appearance:none;display:block;
+    width:100%;max-width:100%;min-width:0;height:100%;min-height:0;margin:0;padding:0 14px;
+    box-sizing:border-box;border:none;background:transparent;font-size:16px;line-height:46px;
+    color:var(--text);font-weight:500}
+  input[type="date"]::-webkit-date-and-time-value{text-align:left;margin:0}
+  .date-input-wrap .date-ph{position:absolute;inset:0;display:flex;align-items:center;
+    padding:0 14px;color:var(--muted);font-size:16px;pointer-events:none;transition:opacity .12s}
+  .date-input-wrap.has-val .date-ph,.date-input-wrap:focus-within .date-ph{opacity:0}
+  .date-input-wrap:not(.has-val):not(:focus-within) input[type="date"]{color:transparent}
+  .date-input-wrap.no-ph input[type="date"]{color:var(--text)}
   .item.expired-item{background:rgba(220,38,38,.12);border:2px solid #dc2626;
     border-radius:12px;padding:6px;}
   @keyframes deadPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.0)}
@@ -1361,7 +1436,7 @@ PAGE = """<!doctype html>
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--accent-hi:color-mix(in srgb,var(--accent) 55%,#ffffff)}}
   :root[data-theme="dark"] input,:root[data-theme="dark"] select{border-color:var(--border)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) input,:root:not([data-theme="light"]) select{border-color:var(--border)}}
-  #hist-from,#hist-to{background:var(--input)!important;color:var(--text)!important;border-color:var(--border)!important}
+  #hist-from,#hist-to{background:transparent!important;color:var(--text)!important;border:none!important}
   :root[data-theme="dark"] .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .chip.clear{background:rgba(148,163,184,.2);color:var(--text)}}
   :root[data-theme="dark"] .urgent-pill.soon{background:rgba(15,23,42,.78);color:#fdba74;border-color:rgba(251,146,60,.45)}
@@ -1502,6 +1577,104 @@ PAGE = """<!doctype html>
   .magnet-slot .ms-del{position:absolute;top:4px;right:4px;width:24px;height:24px;padding:0;
     border-radius:999px;background:rgba(15,23,42,.78);color:#fff;border:1px solid rgba(255,255,255,.35);
     font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  :root{--bay-bg:rgba(15,23,42,.055);--bay-border:rgba(15,23,42,.08);
+    --dc-bg:#ffffff;--dc-rim:inset 0 1px 0 rgba(255,255,255,.85);
+    --dc-shadow:0 14px 28px -8px rgba(15,23,42,.18),0 4px 10px rgba(15,23,42,.08);
+    --dc-border-a:.36;--dc-glow-a:.16;
+    --hud-bg:rgba(255,255,255,.98);--hud-text:#0f172a;--hud-sub:#475569;
+    --hud-border:rgba(15,23,42,.12);--hud-green:#16a34a;--hud-green-bg:rgba(22,163,74,.14);
+    --hud-accent:var(--hud-green);--hud-accent-bg:var(--hud-green-bg);
+    --hud-shadow:0 16px 38px -8px rgba(15,23,42,.22),0 4px 14px rgba(15,23,42,.08)}
+  :root[data-theme="dark"]{--bay-bg:rgba(2,6,23,.48);--bay-border:rgba(255,255,255,.06);
+    --dc-bg:#1c2940;--dc-rim:inset 0 1px 0 rgba(255,255,255,.14);
+    --dc-shadow:0 16px 34px -8px rgba(0,0,0,.58),0 4px 12px rgba(0,0,0,.35);
+    --dc-border-a:.42;--dc-glow-a:.28;
+    --hud-bg:rgba(15,23,42,.97);--hud-text:#f8fafc;--hud-sub:#94a3b8;
+    --hud-border:rgba(255,255,255,.18);--hud-green:#22c55e;--hud-green-bg:rgba(34,197,94,.16);
+    --hud-accent:var(--hud-green);--hud-accent-bg:var(--hud-green-bg);
+    --hud-shadow:0 20px 44px -10px rgba(0,0,0,.62),0 4px 14px rgba(0,0,0,.36)}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+    --bay-bg:rgba(2,6,23,.48);--bay-border:rgba(255,255,255,.06);
+    --dc-bg:#1c2940;--dc-rim:inset 0 1px 0 rgba(255,255,255,.14);
+    --dc-shadow:0 16px 34px -8px rgba(0,0,0,.58),0 4px 12px rgba(0,0,0,.35);
+    --dc-border-a:.42;--dc-glow-a:.28;
+    --hud-bg:rgba(15,23,42,.97);--hud-text:#f8fafc;--hud-sub:#94a3b8;
+    --hud-border:rgba(255,255,255,.18);--hud-green:#22c55e;--hud-green-bg:rgba(34,197,94,.16);
+    --hud-accent:var(--hud-green);--hud-accent-bg:var(--hud-green-bg);
+    --hud-shadow:0 20px 44px -10px rgba(0,0,0,.62),0 4px 14px rgba(0,0,0,.36)}}
+  @keyframes hudPop{
+    0%{opacity:0;transform:scale(.86) translateY(6px)}
+    65%{opacity:1;transform:scale(1.03) translateY(0)}
+    100%{opacity:1;transform:scale(1) translateY(0)}
+  }
+  @keyframes chkRing{from{stroke-dashoffset:145}to{stroke-dashoffset:0}}
+  @keyframes chkMark{from{stroke-dashoffset:36}to{stroke-dashoffset:0}}
+  @keyframes hudIcoDraw{from{stroke-dashoffset:96}to{stroke-dashoffset:0}}
+  #action-hud{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;
+    padding:20px;pointer-events:none;opacity:0;visibility:hidden}
+  #action-hud.show{opacity:1;visibility:visible;transition:none}
+  #action-hud.fading{opacity:0;visibility:visible;transition:opacity .22s ease}
+  #action-hud.hud-shop{--hud-accent:#d97706;--hud-accent-bg:rgba(217,119,6,.15)}
+  #action-hud.hud-cook{--hud-accent:#ea580c;--hud-accent-bg:rgba(234,88,12,.15)}
+  #action-hud.hud-used{--hud-accent:#0284c7;--hud-accent-bg:rgba(2,132,199,.15)}
+  :root[data-theme="dark"] #action-hud.hud-shop{--hud-accent:#fbbf24;--hud-accent-bg:rgba(251,191,36,.16)}
+  :root[data-theme="dark"] #action-hud.hud-cook{--hud-accent:#fb923c;--hud-accent-bg:rgba(251,146,60,.16)}
+  :root[data-theme="dark"] #action-hud.hud-used{--hud-accent:#38bdf8;--hud-accent-bg:rgba(56,189,248,.16)}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]) #action-hud.hud-shop{--hud-accent:#fbbf24;--hud-accent-bg:rgba(251,191,36,.16)}
+    :root:not([data-theme="light"]) #action-hud.hud-cook{--hud-accent:#fb923c;--hud-accent-bg:rgba(251,146,60,.16)}
+    :root:not([data-theme="light"]) #action-hud.hud-used{--hud-accent:#38bdf8;--hud-accent-bg:rgba(56,189,248,.16)}
+  }
+  #action-hud .hud-card{display:flex;flex-direction:column;align-items:center;text-align:center;
+    min-width:178px;max-width:min(280px,84vw);padding:18px 24px 16px;border-radius:20px;
+    background:var(--hud-bg);border:1px solid var(--hud-border);box-shadow:var(--hud-shadow)}
+  #action-hud.show .hud-card{animation:hudPop .22s cubic-bezier(.22,1,.36,1) both}
+  #action-hud .hud-svg{display:block;margin-bottom:10px}
+  #action-hud .hud-fill{fill:var(--hud-accent-bg)}
+  #action-hud .hud-ring{stroke:var(--hud-accent);stroke-dasharray:145;stroke-dashoffset:145}
+  #action-hud .hud-check{stroke:var(--hud-accent);stroke-dasharray:36;stroke-dashoffset:36}
+  #action-hud .hud-ico{display:none}
+  #action-hud:not(.hud-shop):not(.hud-cook):not(.hud-used) .hud-ico-ok{display:inline}
+  #action-hud.hud-shop .hud-ico-shop{display:inline}
+  #action-hud.hud-cook .hud-ico-cook{display:inline}
+  #action-hud.hud-used .hud-ico-used{display:inline}
+  #action-hud .hud-ico-path{stroke:var(--hud-accent);stroke-dasharray:96;stroke-dashoffset:96}
+  #action-hud .hud-ico-dot{fill:var(--hud-accent);opacity:0}
+  #action-hud.show .hud-ring{animation:chkRing .24s cubic-bezier(.33,1,.68,1) forwards}
+  #action-hud.show .hud-check{animation:chkMark .18s cubic-bezier(.22,1,.36,1) .12s forwards}
+  #action-hud.show .hud-ico-path{animation:hudIcoDraw .24s cubic-bezier(.22,1,.36,1) .10s forwards}
+  #action-hud.show .hud-ico-dot{opacity:1;transition:opacity .15s ease .22s}
+  #action-hud .hud-title{font-size:16px;font-weight:800;letter-spacing:-0.015em;color:var(--hud-text);line-height:1.2}
+  #action-hud .hud-sub{font-size:12.5px;font-weight:600;color:var(--hud-sub);margin-top:4px;
+    max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #action-hud .hud-sub:empty{display:none}
+  @keyframes cardLift{from{opacity:.82;transform:translateY(4px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}
+  @keyframes borderSweep{
+    0%{opacity:0;transform:translate3d(-115%,-40%,0) rotate(18deg)}
+    22%{opacity:.85}
+    75%{opacity:.45}
+    100%{opacity:0;transform:translate3d(135%,35%,0) rotate(18deg)}
+  }
+  .detail-bay{position:relative;z-index:12;margin:10px 0 12px;padding:10px 10px 12px;border-radius:20px;
+    background:var(--bay-bg);border:1px solid var(--bay-border)}
+  .detail-bay>.shelf-tray{position:relative;width:100%;background:var(--dc-bg);
+    padding-left:18px;border-radius:16px;overflow:visible;
+    border:1.5px solid rgba(var(--item-accent-rgb,56,189,248),var(--dc-border-a));
+    box-shadow:var(--dc-rim),var(--dc-shadow),0 0 26px -6px rgba(var(--item-accent-rgb,56,189,248),var(--dc-glow-a))}
+  .detail-bay>.shelf-tray::before{content:'';position:absolute;left:4px;top:14px;bottom:14px;width:3px;
+    border-radius:999px;background:var(--item-accent,#38bdf8);pointer-events:none;z-index:3}
+  .detail-bay>.shelf-tray.dc-lift{animation:cardLift .18s cubic-bezier(.22,1,.36,1) both}
+  .dc-sweep{position:absolute;inset:0;border-radius:inherit;overflow:hidden;pointer-events:none;z-index:2}
+  .dc-sweep::after{content:'';position:absolute;top:-35%;left:-20%;width:58%;height:170%;opacity:0;pointer-events:none;
+    background:linear-gradient(105deg,transparent 0%,rgba(255,255,255,.04) 30%,rgba(var(--item-accent-rgb,56,189,248),.34) 48%,rgba(255,255,255,.46) 53%,transparent 74%)}
+  .shelf-tray.dc-sweep-on .dc-sweep::after{animation:borderSweep .55s ease-out both}
+  @media (prefers-reduced-motion:reduce){
+    #action-hud{transition:none}
+    #action-hud.show .hud-card,#action-hud.show .hud-ring,#action-hud.show .hud-check,#action-hud.show .hud-ico-path{animation:none}
+    #action-hud.show .hud-ring,#action-hud.show .hud-check,#action-hud.show .hud-ico-path{stroke-dashoffset:0}
+    #action-hud.show .hud-ico-dot{opacity:1;transition:none}
+    .detail-bay>.shelf-tray.dc-lift,.shelf-tray.dc-sweep-on .dc-sweep::after{animation:none}
+  }
   .tip-wrap{position:relative;display:flex;flex:1;min-width:0}
   .tip-wrap .photo-btn{width:100%}
   .info-pair{position:relative;display:inline-flex;align-items:center;max-width:100%}
@@ -1750,16 +1923,8 @@ PAGE = """<!doctype html>
     background:#e0f2fe;color:#075985;white-space:nowrap;font-variant-numeric:tabular-nums}
   .shelf-item .si-exp.soon{background:#ffedd5;color:#c2410c}
   .shelf-item .si-exp.expired{background:#dc2626;color:#fff}
-  .detail-full{width:100%}
-  .detail-block{padding:0 2px}
-  body.has-sel main{padding-bottom:118px}
-  .hand-hold{position:relative;padding:38px 0 90px 48px;margin:2px 0;
-    transition:transform .22s cubic-bezier(.22,1,.36,1),opacity .18s ease}
-  .hand-hold.entering{transform:translateX(-20px);opacity:.25}
-  .hand-card-box{position:relative;width:100%}
-  .hand-card-box>.shelf-tray{position:relative;border-radius:10px 16px 16px 10px}
-  .hand-grip-img{position:absolute;left:0;top:-23.53%;height:191.76%;width:auto;max-width:none;
-    transform:translateX(-48.2%);z-index:3;pointer-events:none;user-select:none;display:block}
+  .detail-full{position:relative;z-index:12;width:100%}
+  .detail-block{position:relative;z-index:12;padding:0 2px}
   .shelf-tray{width:100%;margin:0;padding:12px 13px;border-radius:16px;background:var(--input);
     border:1.5px solid var(--accent);display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-width:0;
     transition:opacity .15s ease,transform .15s ease}
@@ -1815,13 +1980,15 @@ PAGE = """<!doctype html>
   .st-plan-btn.planned{background:rgba(234,179,8,.18);color:#a16207;border-color:rgba(234,179,8,.55)}
   :root[data-theme="dark"] .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}
   @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .st-plan-btn.planned{background:rgba(234,179,8,.16);color:#fde047;border-color:rgba(250,204,21,.45)}}
-  .st-plan-pop{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:16;width:226px;max-width:calc(100vw - 44px);
+  .st-plan-pop{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:16;width:258px;max-width:calc(100vw - 36px);
     padding:10px;border-radius:12px;background:var(--pop);border:1px solid rgba(234,179,8,.55);
     flex-direction:column;gap:8px}
   .st-plan-wrap.open .st-plan-pop{display:flex}
   .st-plan-pop-lbl{font-size:12px;font-weight:700;color:var(--text)}
   .st-plan-pop-row{display:flex;align-items:center;gap:6px}
   .st-plan-pop input{width:76px;height:34px;font-size:14px;padding:4px 8px;border-radius:8px}
+  .st-plan-pop select,.st-plan-pop .plan-new-in{width:100%;height:34px;font-size:13.5px;padding:4px 9px;border-radius:8px;
+    border:1px solid var(--ghost-border);background:var(--input);color:var(--text);box-sizing:border-box}
   .st-plan-pop-unit{font-size:12px;color:var(--muted);font-weight:600}
   .st-plan-pop-acts{display:flex;gap:6px;align-items:center;justify-content:flex-end}
   .st-plan-pop-acts button{font-size:12px;padding:5px 10px;border-radius:999px;min-height:28px}
@@ -1834,7 +2001,7 @@ PAGE = """<!doctype html>
   .ie-field label{font-size:11px;font-weight:700;color:var(--muted);padding-left:2px}
   .ie-form input,.ie-form select{height:38px;font-size:14px;padding:6px 10px;border-radius:10px;
     border:1px solid var(--ghost-border);background:var(--input);color:var(--text);width:100%;box-sizing:border-box}
-  .ie-chips{display:flex;gap:5px;flex-wrap:wrap}
+  .ie-chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:10px;position:relative;z-index:1}
   .ie-chips button{font-size:11.5px;padding:4px 9px;min-height:26px;border-radius:999px}
   .ie-tools{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
   .ie-tools button{font-size:12px;padding:5px 10px;min-height:28px;border-radius:999px}
@@ -1883,10 +2050,11 @@ PAGE = """<!doctype html>
   .st-used-btn{flex:0 0 auto;border-radius:999px;font-size:13px;font-weight:700;padding:8px 18px;min-height:36px;white-space:nowrap}
   .st-toss-btn{flex:0 0 auto;background:#7f1d1d;color:#fff;border:0;border-radius:999px;font-size:12.5px;font-weight:700;padding:8px 14px;min-height:36px;white-space:nowrap}
   @media (max-width:520px){
-    .hand-hold{padding:35px 0 82px 36px}
-    .hand-hold .st-hero-ico{flex:0 0 56px;width:56px;height:56px}
-    .hand-hold .st-hero-ico .thumb,.hand-hold .st-hero-ico .thumb-emoji{width:56px;height:56px;flex:0 0 56px;border-radius:14px}
-    .hand-hold .st-hero-ico .thumb-emoji{font-size:30px}
+    .detail-bay{padding:8px 8px 10px;border-radius:18px}
+    .detail-bay>.shelf-tray{padding:10px 10px 10px 15px;gap:8px}
+    .detail-bay .st-hero-ico{flex:0 0 56px;width:56px;height:56px}
+    .detail-bay .st-hero-ico .thumb,.detail-bay .st-hero-ico .thumb-emoji{width:56px;height:56px;flex:0 0 56px;border-radius:14px}
+    .detail-bay .st-hero-ico .thumb-emoji{font-size:30px}
     .shelf-tray{padding:10px 9px;gap:8px}
     .shelf-tray .st-top{gap:8px}
     .shelf-tray .st-right-col{gap:5px}
@@ -1924,6 +2092,22 @@ PAGE = """<!doctype html>
   .shop-zone-btn{padding:6px 10px;border-radius:999px;font-size:12.5px;font-weight:600;min-height:32px;
     background:var(--input);color:var(--text);border:1px solid var(--ghost-border);cursor:pointer}
   .shop-zone-btn.rec{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .shop-edit-form{width:100%;margin-top:8px;padding:10px;border-radius:12px;background:var(--ghost-bg);
+    border:1px solid var(--ghost-border);display:flex;flex-direction:column;gap:8px}
+  .shop-edit-row{display:flex;gap:6px;flex-wrap:wrap}
+  .shop-edit-form input,.shop-edit-form select{height:38px;font-size:15px;padding:6px 10px;border-radius:10px;
+    border:1px solid var(--ghost-border);background:var(--input);color:var(--text);box-sizing:border-box}
+  .shop-edit-acts{display:flex;gap:6px;justify-content:flex-end}
+  .shop-edit-acts button{font-size:13px;padding:6px 14px;border-radius:999px;min-height:32px}
+  .shop-meta-row{display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap}
+  .shop-ico-btn{width:34px;height:34px;flex:0 0 34px;padding:0!important;border-radius:999px;
+    background:var(--ghost-bg);color:var(--text);border:1px solid var(--ghost-border);
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .cp-cooked-prompt{margin-top:4px;padding:10px 11px;border-radius:12px;background:var(--ghost-bg);
+    border:1px solid rgba(245,158,11,.5);display:flex;flex-direction:column;gap:8px}
+  .cp-cooked-msg{font-size:13px;font-weight:700;color:var(--text);line-height:1.35}
+  .cp-cooked-btns{display:flex;gap:6px;flex-wrap:wrap}
+  .cp-cooked-btns button{font-size:12.5px;padding:6px 12px;border-radius:999px;min-height:32px}
   .cp-card{padding:12px;border-radius:14px;border:1px solid var(--border);background:var(--input);
     margin-bottom:10px;display:flex;flex-direction:column;gap:6px}
   .cp-card:last-child{margin-bottom:0}
@@ -2066,10 +2250,7 @@ PAGE = """<!doctype html>
   .add-form input,.add-form select{height:46px;font-size:16px;line-height:1.25;padding:10px 12px;
     box-sizing:border-box;vertical-align:middle}
   .add-form select{padding:10px 8px 10px 10px;white-space:nowrap;text-overflow:ellipsis}
-  .add-form .date-wrap{height:46px}
-  .add-form .date-wrap input[type="date"]{height:46px;font-size:16px;padding:10px 12px}
-  .add-form .date-wrap .date-ph{font-size:16px;left:12px}
-  .add-exp-chips{margin-top:6px}
+  .add-exp-chips{margin-top:10px;position:relative;z-index:1}
   .more-opt-wrap{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
   .more-opt-head{font-size:14px;color:var(--muted);padding:4px 2px}
   .more-opt-box{margin-top:8px}
@@ -2123,8 +2304,7 @@ PAGE = """<!doctype html>
   .log-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);overflow-wrap:anywhere}
   .log-meta{color:var(--muted);font-size:11px;margin-top:2px;font-variant-numeric:tabular-nums}
   @media (prefers-reduced-motion:reduce){
-    .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray,.hand-hold{transition:none}
-    .hand-hold.entering{transform:none;opacity:1}
+    .draft-flash,#door-hud,#door-note,.shelf-item,.shelf-tray{transition:none}
     #door-hud:active,#door-note:active,.shelf-item:active{transform:none}
   }
 </style></head><body>
@@ -2244,7 +2424,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="row">
         <div class="field" style="flex:1 0 100%"><label for="expiry">Expiry date (optional)</label>
-        <div class="date-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncExpiryState()" onchange="syncExpiryState()"><span class="date-ph">No expiry date</span></div></div>
+        <div class="date-input-wrap" id="expiry-wrap"><input id="expiry" type="date" aria-label="Expiry date" oninput="syncDateWrap(this)" onchange="syncDateWrap(this)"><span class="date-ph">No expiry date</span></div></div>
       </div>
       <div class="chips add-exp-chips">
         <button type="button" class="chip" onclick="setExpiry(3)">+3d</button>
@@ -2600,6 +2780,7 @@ PAGE = """<!doctype html>
             </div>
             <div class="row" style="margin-top:8px">
               <button type="button" class="ghost" onclick="loadApiLogs()">↻ Refresh</button>
+              <button type="button" class="ghost" onclick="exportApiLogs()">⬇ Export CSV</button>
               <button type="button" class="danger" onclick="clearApiLogs()">Clear logs</button>
             </div>
             <div id="logs-list" class="log-list"></div>
@@ -2613,8 +2794,8 @@ PAGE = """<!doctype html>
           <div id="hist-box" style="display:none;margin-top:8px">
             <p id="hist-summary" style="color:var(--muted);font-size:14px;margin:0 0 8px">Loading…</p>
             <div class="row">
-              <div class="field"><label for="hist-from">From</label><input type="date" id="hist-from" aria-label="From date"></div>
-              <div class="field"><label for="hist-to">To</label><input type="date" id="hist-to" aria-label="To date"></div>
+              <div class="field"><label for="hist-from">From</label><div class="date-input-wrap no-ph"><input type="date" id="hist-from" aria-label="From date"></div></div>
+              <div class="field"><label for="hist-to">To</label><div class="date-input-wrap no-ph"><input type="date" id="hist-to" aria-label="To date"></div></div>
             </div>
             <div class="row" style="margin-top:8px">
               <select id="hist-reason" aria-label="Reason filter" style="flex:1">
@@ -2701,7 +2882,7 @@ PAGE = """<!doctype html>
       </div>
       <div class="cp-field">
         <label for="cp-date">Target date (optional)</label>
-        <input id="cp-date" type="date">
+        <div class="date-input-wrap" id="cp-date-wrap"><input id="cp-date" type="date" aria-label="Target date" oninput="syncDateWrap(this)" onchange="syncDateWrap(this)"><span class="date-ph">No target date</span></div>
       </div>
       <div class="cp-field">
         <div class="cp-lbl-row">
@@ -2747,9 +2928,11 @@ PAGE = """<!doctype html>
   </div>
 </div>
 <div id="toast"><span id="toast-text"></span><button id="toast-undo" onclick="doUndo()">Undo</button></div>
+<div id="action-hud" class="action-hud" role="status" aria-live="polite" aria-atomic="true"><div class="hud-card"><svg class="hud-svg" width="54" height="54" viewBox="0 0 54 54" fill="none" aria-hidden="true"><circle class="hud-fill" cx="27" cy="27" r="24"/><circle class="hud-ring" cx="27" cy="27" r="23" stroke-width="2.75" stroke-linecap="round" transform="rotate(-90 27 27)"/><g class="hud-ico hud-ico-ok"><path class="hud-check" d="M17.5 27.8 L24.2 34.4 L37 20.6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></g><g class="hud-ico hud-ico-shop"><path class="hud-ico-path" d="M15.5 19.5 h3.4 l2.4 11.2 h13.8 l2.2 -7.8 h-14.6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle class="hud-ico-dot" cx="22.8" cy="35.6" r="2"/><circle class="hud-ico-dot" cx="33.4" cy="35.6" r="2"/></g><g class="hud-ico hud-ico-cook"><path class="hud-ico-path" d="M19 31 v3.5 h16 V31 M19 30 c-2.8 -.4 -4.5 -2.7 -4 -5.3 c.4 -2.2 2.4 -3.7 4.6 -3.5 c1 -2.7 3.7 -4.4 6.7 -4.2 c3.1 .2 5.6 2.1 6.4 4.8 c2.3 .2 4.1 2.1 4.1 4.4 c0 2.2 -1.6 3.9 -3.8 3.8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></g><g class="hud-ico hud-ico-used"><path class="hud-check" d="M17.5 27.8 L24.2 34.4 L37 20.6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></g></svg><div class="hud-title" id="hud-title"></div><div class="hud-sub" id="hud-sub"></div></div></div>
 <div id="info-tip" role="tooltip" aria-live="polite"><div class="it-body"><div class="it-title" id="info-tip-title"></div><div class="it-text" id="info-tip-text"></div></div><button type="button" class="it-close" onclick="hideInfo()" aria-label="Close">✕</button></div>
 <script>
-let items=[], presets=[], frequent=[], shopping=[], staples=[], cookPlan=[], lastRecipes=[], editingId=null, editingInlineId=null, addMode='manual', buyingShopId=null;
+let items=[], presets=[], frequent=[], shopping=[], staples=[], cookPlan=[], lastRecipes=[], editingId=null, editingInlineId=null, addMode='manual', buyingShopId=null, editingShopId=null;
+const EDIT_ICO='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
 let sortBy='expiry', quickFilter='all', planFilter=false, zoneFilter='', aiSortIds=null, aiSortPrompt='', aiSortReason='';
 const TIPS={
   scan:['🔍 Scan item','Opens your camera. Take a clear photo of the front label or best-by date — AI reads the name, quantity, unit, and expiry, and uses it as the item’s icon.'],
@@ -3088,16 +3271,82 @@ function renderShop(){
     `<div style="font-weight:700;color:var(--muted);margin:12px 0 4px">${sec}</div>`+
     shopping.filter(i=>(i.section||'Other')===sec).map(i=>{
       const defLoc=FRIDGE_LOCS.includes(i.default_location)?i.default_location:'Fridge';
+      const isEd=(editingShopId===i.id);
+      const curU=String(i.unit||'');
+      const unitList=INLINE_UNITS.includes(curU)?INLINE_UNITS:[...INLINE_UNITS,curU];
       const sortBar=(buyingShopId===i.id)?`<div class="shop-sort-row" onclick="event.stopPropagation()">`+
         `<span class="shop-sort-lbl">Put away in:</span>`+
         FRIDGE_LOCS.map(z=>`<button type="button" class="shop-zone-btn${z===defLoc?' rec':''}" onclick="confirmBought(${i.id},'${z}')">${ZONE_ICO[z]} ${z}</button>`).join('')+
         `<button type="button" class="ghost" style="padding:5px 9px;font-size:12px;border-radius:999px" onclick="cancelBought()">Cancel</button></div>`:'';
-      return `<div class="item"><div class="grow"><div class="name">${esc(i.name)}</div>
-    <div class="meta">need ${i.qty}${i.unit?' '+esc(i.unit):''}</div></div>
-    <div class="actions"><span class="info-pair"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button><button type="button" class="info-btn" data-tip="bought" aria-label="Info: Bought">i</button></span>
-    <button class="danger" onclick="delShop(${i.id})">✕</button></div>${sortBar}</div>`;
+      const editBar=isEd?`<div class="shop-edit-form" onclick="event.stopPropagation()">`+
+        `<input id="se-name-${i.id}" value="${escAttr(i.name)}" placeholder="Item name" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();saveShopEdit(${i.id});}">`+
+        `<div class="shop-edit-row">`+
+        `<input id="se-qty-${i.id}" type="number" inputmode="decimal" min="0.1" step="any" value="${fmtNum(i.qty)}" style="flex:.8;min-width:74px" aria-label="Quantity" onkeydown="if(event.key==='Enter'){event.preventDefault();saveShopEdit(${i.id});}">`+
+        `<select id="se-unit-${i.id}" style="flex:1.2;min-width:96px" aria-label="Unit">${unitList.map(u=>`<option value="${escAttr(u)}"${u===curU?' selected':''}>${u?esc(u):'— unit —'}</option>`).join('')}</select>`+
+        `</div>`+
+        `<div class="shop-edit-acts">`+
+        `<button type="button" class="ghost" onclick="cancelShopEdit()">Cancel</button>`+
+        `<button type="button" onclick="saveShopEdit(${i.id})">Save</button>`+
+        `</div></div>`:'';
+      const qtyTxt=fmtNum(i.qty)+(i.unit?' '+esc(pluralUnit(i.qty,i.unit)):'');
+      return `<div class="item" data-shop-id="${i.id}"><div class="grow"><div class="name">${esc(i.name)}</div>
+    <div class="shop-meta-row"><div class="st-stepper" onclick="event.stopPropagation()">
+      <button type="button" onclick="bumpShop(${i.id},-1)" aria-label="Decrease shopping quantity">−</button>
+      <div class="qty">${qtyTxt}</div>
+      <button type="button" onclick="bumpShop(${i.id},1)" aria-label="Increase shopping quantity">+</button>
+    </div></div></div>
+    <div class="actions"><button type="button" class="shop-ico-btn" onclick="startShopEdit(${i.id})" aria-label="Edit shopping item" title="Edit">${EDIT_ICO}</button>
+    <span class="info-pair"><button class="ghost" onclick="bought(${i.id})">Bought ✓</button><button type="button" class="info-btn" data-tip="bought" aria-label="Info: Bought">i</button></span>
+    <button class="danger" onclick="delShop(${i.id})">✕</button></div>${editBar}${sortBar}</div>`;
     }).join('')
   ).join('');
+}
+function startShopEdit(id){
+  buyingShopId=null;
+  editingShopId=(editingShopId===id?null:id);
+  playDoorSound('tap');
+  renderShop();
+  if(editingShopId===id){
+    const n=document.getElementById('se-qty-'+id)||document.getElementById('se-name-'+id);
+    if(n) n.focus();
+  }
+}
+function cancelShopEdit(){
+  editingShopId=null;
+  renderShop();
+}
+async function saveShopEdit(id){
+  const name=(document.getElementById('se-name-'+id)?.value||'').trim();
+  const qv=parseFloat(document.getElementById('se-qty-'+id)?.value);
+  const unit=(document.getElementById('se-unit-'+id)?.value||'').trim();
+  if(!name){ showToast('⚠️ Item name is required'); return; }
+  if(!Number.isFinite(qv)||qv<=0){ showToast('⚠️ Enter a valid quantity'); return; }
+  const r=await fetch('/api/shopping/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name,qty:qv,unit})});
+  if(r.status===401){ location.reload(); return; }
+  if(!r.ok){
+    const d=await r.json().catch(()=>({}));
+    showToast('⚠️ '+(d.error||'Save failed'));
+    return;
+  }
+  editingShopId=null;
+  haptic(10);
+  await loadShop();
+  showActionHud('Changes Saved', name+' · '+fmtNum(qv)+(unit?' '+unit:''));
+}
+async function bumpShop(id,delta){
+  const s=shopping.find(x=>x.id===id); if(!s) return;
+  const next=Math.round((Number(s.qty||1)+delta)*1000)/1000;
+  if(next<=0){
+    if(confirm('Remove '+s.name+' from shopping list?')){
+      await delShop(id);
+    }
+    return;
+  }
+  const r=await fetch('/api/shopping/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({qty:next})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){ haptic(6); await loadShop(); }
 }
 async function addShop(){
   const name=document.getElementById('shop-name').value.trim(); if(!name) return;
@@ -3123,10 +3372,12 @@ async function need(id){
   }
   await fetch('/api/shopping',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:i.name,qty:1,unit:i.unit})});
+  haptic(10);
   await loadShop();
-  showToast('🛒 Added '+i.name+' to shopping list');
+  showActionHud('Added to Shopping', i.name, 'shop');
 }
 function bought(id){
+  editingShopId=null;
   buyingShopId=(buyingShopId===id?null:id);
   playDoorSound('tap');
   renderShop();
@@ -3144,15 +3395,20 @@ async function confirmBought(id,loc){
   const d=await r.json().catch(()=>({}));
   if(r.ok&&d.id) lastAddedId=d.id;
   loadShop(); load();
-  if(r.ok) showToast('✅ Put '+d.name+' ('+d.qty+(d.unit?' '+d.unit:'')+') in '+d.location+
-    (d.expiry?', expires '+d.expiry:''));
+  if(r.ok){
+    const qtyLbl=fmtNum(d.qty)+(d.unit?' '+d.unit:'');
+    showActionHud('Put Away', d.name+' ('+qtyLbl+') · '+d.location, 'ok');
+  }
 }
 async function delShop(id){
   await fetch('/api/shopping/'+id,{method:'DELETE'}); loadShop();
 }
+function syncDateWrap(el){
+  const w=el&&el.closest('.date-input-wrap');
+  if(w) w.classList.toggle('has-val', Boolean(el.value));
+}
 function syncExpiryState(){
-  const el=document.getElementById('expiry'), w=document.getElementById('expiry-wrap');
-  if(el&&w) w.classList.toggle('has-val', Boolean(el.value));
+  syncDateWrap(document.getElementById('expiry'));
 }
 function setExpiry(days){
   const el=document.getElementById('expiry');
@@ -3960,9 +4216,10 @@ function planNoteHtml(i,extraCls){
 const INLINE_UNITS=['','Pcs','pack','bag','box','bottle','can','jar','carton','tray','tub','loaf','bunch','dozen','lb','oz','kg','g','ml','L','gallon'];
 function setInlineExpiry(id,days){
   const el=document.getElementById('ie-exp-'+id); if(!el) return;
-  if(!days){ el.value=''; return; }
+  if(!days){ el.value=''; syncDateWrap(el); return; }
   const d=new Date(); d.setDate(d.getDate()+days);
   el.value=localDateStr(d);
+  syncDateWrap(el);
 }
 function startInlineEdit(id){
   selectedShelfId=id;
@@ -4000,7 +4257,7 @@ async function saveInlineEdit(id){
   editingInlineId=null;
   haptic(10);
   await load();
-  showToast('✅ Saved '+name);
+  showActionHud('Changes Saved', name+' · '+payload.location);
 }
 async function uploadInlinePhoto(id,input){
   const file=input.files&&input.files[0]; if(!file) return;
@@ -4018,6 +4275,14 @@ async function uploadInlinePhoto(id,input){
   }catch(e){ showToast('⚠️ Photo upload failed'); }
   input.value='';
 }
+function syncPlanTarget(id){
+  const sel=document.getElementById('plan-target-'+id);
+  const newIn=document.getElementById('plan-new-title-'+id);
+  if(!sel||!newIn) return;
+  const isNew=(sel.value==='__new__');
+  newIn.style.display=isNew?'':'none';
+  if(isNew) newIn.focus();
+}
 async function confirmAddToPlan(id,clearOnly){
   const inp=document.getElementById('plan-qty-'+id);
   const qty=clearOnly?0:parseFloat(inp?inp.value:'0');
@@ -4026,9 +4291,22 @@ async function confirmAddToPlan(id,clearOnly){
     if(inp) inp.focus();
     return;
   }
+  const body={qty,clear:Boolean(clearOnly)};
+  if(!clearOnly){
+    const sel=document.getElementById('plan-target-'+id);
+    const val=sel?sel.value:'__new__';
+    if(val==='__new__'){
+      const tIn=document.getElementById('plan-new-title-'+id);
+      const nt=(tIn?tIn.value:'').trim();
+      body.create_new=true;
+      if(nt) body.new_title=nt;
+    } else if(val){
+      body.cook_plan_id=parseInt(val,10);
+    }
+  }
   const r=await fetch('/api/items/'+id+'/plan',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({qty,clear:Boolean(clearOnly)})});
+    body:JSON.stringify(body)});
   if(r.status===401){ location.reload(); return; }
   const d=await r.json().catch(()=>({}));
   if(!r.ok){ showToast('⚠️ '+(d.error||'Could not update Cook Plan')); return; }
@@ -4036,24 +4314,88 @@ async function confirmAddToPlan(id,clearOnly){
   haptic(10);
   await Promise.all([load(), loadCookPlan()]);
   if(clearOnly) showToast('Removed from Cook Plan');
-  else showToast('🍳 Added '+fmtNum(qty)+(d.unit?' '+d.unit:'')+' to Cook Plan');
+  else {
+    const qtyLbl=fmtNum(qty)+(d.unit?' '+d.unit:'');
+    const sub=d.plan_title?(qtyLbl+' · '+d.plan_title):qtyLbl;
+    showActionHud('Added to Cook Plan', sub, 'cook');
+  }
 }
-let handJustSelected=false;
+const ITEM_ACCENT_RULES=[
+  [/dumpling|gyoza|ha cao|cheese|butter|banana|lemon|corn|egg|noodle|ramen|pasta|bread|loaf|bun|cake|cookie/, '#facc15', '250,204,21'],
+  [/coconut|spinach|lettuce|kale|greens|avocado|broccoli|cucumber|celery|herb|cilantro|lime|rau|cải|dừa|green/, '#4ade80', '74,222,128'],
+  [/yogurt|berry|berries|grape|plum|eggplant|ube|taro/, '#c084fc', '192,132,252'],
+  [/beef|steak|pork|bacon|ham|tomato|apple|chili|pepper|sausage|meat|thịt|bò|heo|táo|ớt|sauce|ketchup/, '#f87171', '248,113,113'],
+  [/carrot|orange|chicken|salmon|shrimp|mango|peach|pumpkin|soup|gà|tôm|cam|leftover/, '#fb923c', '251,146,60'],
+  [/milk|fish|tuna|tofu|rice|ice|water|sữa|cá|gạo|đậu/, '#38bdf8', '56,189,248']
+];
+const iconAccentCache={};
+function itemAccentFor(i){
+  const key=i&&i.photo?(i.id+':'+i.photo):'';
+  if(key&&iconAccentCache[key]) return iconAccentCache[key];
+  const n=((i&&i.name)||'').toLowerCase();
+  for(const [re,hex,rgb] of ITEM_ACCENT_RULES){
+    if(re.test(n)) return {hex,rgb};
+  }
+  if(i&&i.kind==='cooked') return {hex:'#fb923c',rgb:'251,146,60'};
+  return {hex:'#38bdf8',rgb:'56,189,248'};
+}
+function rgbToHex(r,g,b){
+  return '#'+[r,g,b].map(v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0')).join('');
+}
+function sampleItemIconAccent(item,cardEl){
+  if(!item||!item.photo||!cardEl) return;
+  const key=item.id+':'+item.photo;
+  const apply=acc=>{
+    if(!cardEl||!cardEl.isConnected) return;
+    cardEl.style.setProperty('--item-accent',acc.hex);
+    cardEl.style.setProperty('--item-accent-rgb',acc.rgb);
+  };
+  if(iconAccentCache[key]){ apply(iconAccentCache[key]); return; }
+  const img=cardEl.querySelector('.st-hero-ico img.thumb');
+  if(!img) return;
+  const run=()=>{
+    try{
+      const c=document.createElement('canvas'); c.width=16; c.height=16;
+      const ctx=c.getContext('2d',{willReadFrequently:true});
+      ctx.drawImage(img,0,0,16,16);
+      const d=ctx.getImageData(0,0,16,16).data;
+      let rSum=0,gSum=0,bSum=0,wSum=0;
+      for(let y=0;y<16;y++){
+        for(let x=0;x<16;x++){
+          const idx=(y*16+x)*4, a=d[idx+3];
+          if(a<180) continue;
+          const r=d[idx],g=d[idx+1],b=d[idx+2];
+          const mx=Math.max(r,g,b), mn=Math.min(r,g,b), sat=mx?(mx-mn)/mx:0;
+          if(sat<0.22||mx<45||(mn>232&&sat<0.12)) continue;
+          const edge=(x<3||x>12||y<3||y>12)?1.8:1;
+          const w=sat*sat*edge;
+          rSum+=r*w; gSum+=g*w; bSum+=b*w; wSum+=w;
+        }
+      }
+      if(wSum>0.05){
+        let r=rSum/wSum, g=gSum/wSum, b=bSum/wSum;
+        const lum=0.299*r+0.587*g+0.114*b;
+        if(lum<115){ const boost=115/Math.max(lum,30); r=Math.min(255,r*boost); g=Math.min(255,g*boost); b=Math.min(255,b*boost); }
+        const rr=Math.round(r), gg=Math.round(g), bb=Math.round(b);
+        const acc={hex:rgbToHex(rr,gg,bb),rgb:`${rr},${gg},${bb}`};
+        iconAccentCache[key]=acc;
+        apply(acc);
+      }
+    }catch(e){}
+  };
+  if(img.complete&&img.naturalWidth>0) run();
+  else img.addEventListener('load',run,{once:true});
+}
+let detailAnim=null;
 function selectShelfItem(id){
-  if(selectedShelfId===id){ selectedShelfId=null; editingInlineId=null; handJustSelected=false; }
-  else { selectedShelfId=id; handJustSelected=true; if(editingInlineId!==id) editingInlineId=null; }
+  if(selectedShelfId===id){ selectedShelfId=null; editingInlineId=null; detailAnim=null; }
+  else { selectedShelfId=id; detailAnim={id,lift:true,sweep:true}; if(editingInlineId!==id) editingInlineId=null; }
   playDoorSound('tap');
   haptic(6);
   render();
-  if(handJustSelected){
-    handJustSelected=false;
-    const hh=document.querySelector('.hand-hold.entering');
-    if(hh){
-      requestAnimationFrame(()=>{
-        hh.classList.remove('entering');
-        try{ hh.scrollIntoView({block:'nearest',behavior:'smooth'}); }catch(e){}
-      });
-    }
+  if(selectedShelfId===id){
+    const bay=document.querySelector('.detail-bay');
+    if(bay) requestAnimationFrame(()=>{ try{ bay.scrollIntoView({block:'nearest',behavior:'smooth'}); }catch(e){} });
   }
 }
 async function moveZone(id,loc){
@@ -4103,7 +4445,6 @@ function render(){
   document.getElementById('itemcount').textContent=items.length;
   document.getElementById('shopcount').textContent=shopping.length;
   const cc=document.getElementById('cookcount'); if(cc) cc.textContent=cookPlan.length;
-  document.body.classList.toggle('has-sel', Boolean(selectedShelfId && editingInlineId!==selectedShelfId));
   updateDoorHud();
   syncInvViewBtns();
   const q=document.getElementById('search').value.trim().toLowerCase();
@@ -4142,13 +4483,15 @@ function render(){
   el.className='fridge-cab';
   const zones=FRIDGE_LOCS.filter(loc=>shown.some(i=>i.location===loc));
   if(rest.length) zones.push('Non-fridge');
-  const editSvg='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+  const editSvg=EDIT_ICO;
   const inlineEditHtml=i=>{
     const curU=String(i.unit||'');
     const unitList=INLINE_UNITS.includes(curU)?INLINE_UNITS:[...INLINE_UNITS,curU];
     const curLoc=FRIDGE_LOCS.includes(i.location)?i.location:'Fridge';
     const curKind=(i.kind==='cooked'?'cooked':'raw');
-    return `<div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
+    const acc=itemAccentFor(i);
+    return `<div class="detail-bay" onclick="event.stopPropagation()"><div class="shelf-tray" data-item-id="${i.id}" style="--item-accent:${acc.hex};--item-accent-rgb:${acc.rgb}" onclick="event.stopPropagation()">
+      <span class="dc-sweep" aria-hidden="true"></span>
       <div class="st-head">
         <div class="st-name">✏️ Edit item</div>
         <button type="button" class="st-close" onclick="cancelInlineEdit()" aria-label="Cancel edit" title="Cancel">×</button>
@@ -4188,7 +4531,7 @@ function render(){
         </div>
         <div class="ie-field">
           <label for="ie-exp-${i.id}">Expiry date</label>
-          <input id="ie-exp-${i.id}" type="date" value="${escAttr(i.expiry||'')}">
+          <div class="date-input-wrap${i.expiry?' has-val':''}" id="ie-exp-wrap-${i.id}"><input id="ie-exp-${i.id}" type="date" value="${escAttr(i.expiry||'')}" oninput="syncDateWrap(this)" onchange="syncDateWrap(this)"><span class="date-ph">No expiry date</span></div>
         </div>
         <div class="ie-chips">
           <button type="button" class="chip" onclick="setInlineExpiry(${i.id},3)">+3d</button>
@@ -4207,7 +4550,7 @@ function render(){
           <button type="button" class="ghost ie-cancel" onclick="cancelInlineEdit()">Cancel</button>
         </div>
       </div>
-    </div>`;
+    </div></div>`;
   };
   const renderItemDetail=i=>{
     if(editingInlineId===i.id) return inlineEditHtml(i);
@@ -4221,7 +4564,11 @@ function render(){
       `<button type="button" class="st-move-opt" onclick="event.stopPropagation();moveZone(${i.id},'${z}')">${locIcon[z]} ${z}</button>`
     ).join('');
     const isExp=daysLeft(i.expiry)!==null&&daysLeft(i.expiry)<0;
-    return `<div class="hand-hold${handJustSelected?' entering':''}" onclick="event.stopPropagation()"><div class="hand-card-box"><div class="shelf-tray" data-item-id="${i.id}" onclick="event.stopPropagation()">
+    const acc=itemAccentFor(i);
+    const anim=(detailAnim&&detailAnim.id===i.id)?detailAnim:null;
+    const animCls=(anim&&anim.lift?' dc-lift':'')+(anim&&anim.sweep?' dc-sweep-on':'');
+    return `<div class="detail-bay" onclick="event.stopPropagation()"><div class="shelf-tray${animCls}" data-item-id="${i.id}" style="--item-accent:${acc.hex};--item-accent-rgb:${acc.rgb}" onclick="event.stopPropagation()">
+      <span class="dc-sweep" aria-hidden="true"></span>
       <div class="st-top">
         <div class="st-hero-ico">${itemIcon(i)}</div>
         <div class="st-right-col">
@@ -4243,7 +4590,11 @@ function render(){
               <button type="button" class="st-plan-btn${isInCookPlan(i)?' planned':''}" onclick="togglePlanPop(event,this)" aria-label="Add to Cook Plan" title="Add to Cook Plan">🍳 Cook Plan</button>
               <div class="st-plan-pop" onclick="event.stopPropagation()">
                 <div class="st-plan-pop-lbl">${rem>0?`Add to Cook Plan (max ${fmtNum(rem)}${i.unit?' '+esc(i.unit):''})`:'All quantity is in Cook Plan'}</div>
-                ${rem>0?`<div class="st-plan-pop-row"><input id="plan-qty-${i.id}" type="number" inputmode="decimal" min="0.1" max="${fmtNum(rem)}" step="any" value="${defAdd}" aria-label="Quantity to add to Cook Plan" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}"><span class="st-plan-pop-unit">${esc(i.unit||'qty')}</span></div>`:''}
+                ${rem>0?`<div class="st-plan-pop-row"><input id="plan-qty-${i.id}" type="number" inputmode="decimal" min="0.1" max="${fmtNum(rem)}" step="any" value="${defAdd}" aria-label="Quantity to add to Cook Plan" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}"><span class="st-plan-pop-unit">${esc(i.unit||'qty')}</span></div>`+
+                  `<select id="plan-target-${i.id}" aria-label="Choose Cook Plan" onchange="syncPlanTarget(${i.id})">`+
+                  (cookPlan.length?`<optgroup label="Existing Cook Plans">${cookPlan.map(cp=>{const linked=(cp.item_id===i.id||(Array.isArray(cp.fridge_item_ids)&&cp.fridge_item_ids.includes(i.id)));return `<option value="${cp.id}"${linked?' selected':''}>${esc(cp.title)}</option>`;}).join('')}</optgroup>`:'')+
+                  `<option value="__new__"${cookPlan.length?'':' selected'}>＋ Create new Cook Plan…</option></select>`+
+                  `<input id="plan-new-title-${i.id}" class="plan-new-in" type="text" maxlength="120" placeholder="New plan name (e.g. ${escAttr(i.name)} dish)" style="${cookPlan.length?'display:none':''}" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmAddToPlan(${i.id},false);}">`:''}
                 <div class="st-plan-pop-acts">
                   ${p>0?`<button type="button" class="ghost" onclick="confirmAddToPlan(${i.id},true)">Clear</button>`:''}
                   <button type="button" class="ghost" onclick="this.closest('.st-plan-wrap').classList.remove('open')">Cancel</button>
@@ -4264,7 +4615,7 @@ function render(){
         ${isExp?`<button type="button" class="st-toss-btn" onclick="tossExpired(${i.id})">Toss expired</button>`:''}
         <button type="button" class="danger st-used-btn" onclick="used(${i.id})">✓ Used up</button>
       </div>
-    </div><img class="hand-grip-img" src="/hand-grip.png" alt="" aria-hidden="true" decoding="async"></div></div>`;
+    </div></div>`;
   };
   const tileHtml=i=>{
     const inP=isInCookPlan(i);
@@ -4335,6 +4686,12 @@ function render(){
       `</div>`+bodyHtml+`</section>`;
   }).join('');
   lastAddedId=null;
+  detailAnim=null;
+  if(selectedShelfId){
+    const selObj=items.find(x=>x.id===selectedShelfId);
+    const cardEl=el.querySelector(`.detail-bay>.shelf-tray[data-item-id="${selectedShelfId}"]`);
+    if(selObj&&cardEl) sampleItemIconAccent(selObj,cardEl);
+  }
 }
 function edit(id){
   const i=items.find(x=>x.id===id); if(!i) return;
@@ -4400,9 +4757,16 @@ async function add(){
           expiry:[dup.expiry,payload.expiry].filter(Boolean).sort()[0]||''})});
       document.getElementById('name').value='';
       document.getElementById('qty').value='1';
-      load(); return;
+      setUnit('');
+      document.getElementById('expiry').value='';
+      syncExpiryState();
+      haptic(10);
+      await load();
+      showActionHud('Changes Saved', dup.name+' · '+dup.location);
+      return;
     }
   }
+  const wasEdit=Boolean(editingId);
   let itemId=editingId;
   if(editingId){
     await fetch('/api/items/'+editingId,{method:'PATCH',headers:{'Content-Type':'application/json'},
@@ -4432,8 +4796,32 @@ async function add(){
   const vd=document.getElementById('voice-draft'); if(vd) vd.value='';
   setVoiceStatus('');
   await load();
-  showToast('✅ Added '+name+' ('+payload.qty+(payload.unit?' '+payload.unit:'')+
-    ') to '+payload.location);
+  showActionHud(wasEdit?'Changes Saved':'Item Added', name+' · '+payload.location);
+}
+let hudTimer=null, hudHideTimer=null;
+function showActionHud(title,sub,kind,opts){
+  hideInfo();
+  if(!(opts&&opts.keepToast)){
+    clearTimeout(undoTimer);
+    const toastEl=document.getElementById('toast');
+    if(toastEl) toastEl.style.display='none';
+  }
+  const hud=document.getElementById('action-hud');
+  if(!hud) return;
+  const tEl=document.getElementById('hud-title');
+  const sEl=document.getElementById('hud-sub');
+  if(tEl) tEl.textContent=title||'';
+  if(sEl) sEl.textContent=sub||'';
+  clearTimeout(hudTimer); clearTimeout(hudHideTimer);
+  hud.classList.remove('show','fading','hud-shop','hud-cook','hud-used');
+  if(kind==='shop'||kind==='cook'||kind==='used') hud.classList.add('hud-'+kind);
+  void hud.offsetWidth;
+  hud.classList.add('show');
+  hudTimer=setTimeout(()=>{
+    hud.classList.add('fading');
+    hud.classList.remove('show');
+    hudHideTimer=setTimeout(()=>{ hud.classList.remove('fading','hud-shop','hud-cook','hud-used'); },260);
+  },1200);
 }
 function showToast(msg){
   hideInfo();
@@ -4464,6 +4852,7 @@ async function bump(id,delta){
   }
   await fetch('/api/items/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({delta})});
+  if(selectedShelfId===id) detailAnim={id,lift:false,sweep:true};
   load();
 }
 let undoItem=null, undoTimer=null;
@@ -4508,7 +4897,10 @@ async function used(id){
   await animateLeave(id);
   await fetch('/api/items/'+id,{method:'DELETE'});
   await load();
-  if(i) showUndo(i);
+  if(i){
+    showUndo(i);
+    showActionHud('Used Up', i.name+(i.location?' · '+i.location:''), 'used', {keepToast:true});
+  }
 }
 document.getElementById('name').addEventListener('keydown',e=>{if(e.key==='Enter')add();});
 async function enablePush(){
@@ -4957,7 +5349,7 @@ function toggleCookSection(which,forceOpen){
   try{ localStorage.setItem('cook-sec-'+which, open?'1':'0'); }catch(e){}
   playDoorSound('tap');
 }
-let cpModalEditId=null, cpModalFridgeIds=[], cpModalMissing=[], cpAiPrevSnapshot=null, openQuickAddDishId=null;
+let cpModalEditId=null, cpModalFridgeIds=[], cpModalMissing=[], cpAiPrevSnapshot=null, openQuickAddDishId=null, cookedPromptId=null;
 async function loadCookPlan(){
   const r=await fetch('/api/cook-plan');
   if(r.status===401){ location.reload(); return; }
@@ -4993,7 +5385,9 @@ function renderCookPlan(){
     for(const fid of linkedIds){
       const it=itemById.get(fid);
       if(it){
-        const qtySuffix=(x.item_id===fid && x.planned_qty>0)?(' ('+fmtNum(x.planned_qty)+(it.unit?' '+it.unit:'')+')'):'';
+        const mapQty=(x.item_qtys&&Number(x.item_qtys[String(fid)]))||0;
+        const rq=mapQty>0?mapQty:((x.item_id===fid && x.planned_qty>0)?x.planned_qty:0);
+        const qtySuffix=rq>0?(' ('+fmtNum(rq)+(it.unit?' '+it.unit:'')+')'):'';
         chips.push(`<span class="cp-chip cp-chip-in">✓ ${esc(it.name+qtySuffix)}</span>`);
         shownLow.add(it.name.toLowerCase());
       }
@@ -5026,6 +5420,15 @@ function renderCookPlan(){
         <button type="button" onclick="quickAddTextToDish(${x.id})">Add</button>
       </div>
     </div>`:'';
+    const cOpen=(cookedPromptId===x.id);
+    const cookedBox=cOpen?`<div class="cp-cooked-prompt" id="cp-cooked-prompt-${x.id}">
+      <div class="cp-cooked-msg">🍳 Marked cooked! Remove this plan or save it for future meals?</div>
+      <div class="cp-cooked-btns">
+        <button type="button" class="danger" onclick="finishCookPlan(${x.id},'remove')">Remove plan</button>
+        <button type="button" onclick="finishCookPlan(${x.id},'save')">Save for future</button>
+        <button type="button" class="ghost" onclick="cancelCookedPrompt()">Cancel</button>
+      </div>
+    </div>`:'';
     return `<div class="cp-card${x.priority?' prio':''}" data-plan-id="${x.id}">
       <div class="cp-head">
         <div class="cp-title">${x.priority?'👉 ':''}${esc(x.title)}</div>
@@ -5037,12 +5440,12 @@ function renderCookPlan(){
       ${tags.length?`<div class="cp-tags">${tags.map(t=>`<span class="cp-tag">${esc(t)}</span>`).join('')}</div>`:''}
       ${chips.length?`<div class="cp-ing-row">${chips.join('')}</div>`:''}
       ${x.steps?`<div style="font-size:14px;line-height:1.4">${esc(x.steps)}</div>`:''}
-      ${qTray}
+      ${qTray}${cookedBox}
       <div class="cp-acts">
         <button type="button" class="ghost" onclick="openCookPlanModal(${x.id})">✏️ Edit</button>
         <button type="button" class="ghost" onclick="toggleQuickAddToDish(${x.id})">${qOpen?'Done':'+ Add to dish'}</button>
         ${(x.missing||[]).length?`<button type="button" class="ghost" onclick="addMissingToShop(${x.id})">🛒 Add missing</button>`:''}
-        <button type="button" class="ghost" onclick="delCookPlan(${x.id},true)">✓ Cooked</button>
+        <button type="button" class="ghost" onclick="promptCookedPlan(${x.id})">✓ Cooked</button>
         <button type="button" class="ghost cp-prio-btn${x.priority?' on':''}" onclick="toggleCookPlanPriority(${x.id})">${x.priority?'👍 Prioritized':'👍 Prioritize'}</button>
         <button type="button" class="danger" onclick="delCookPlan(${x.id},false)" aria-label="Remove dish">✕</button>
       </div>
@@ -5100,6 +5503,7 @@ function openCookPlanModal(editId,openAi){
   document.getElementById('cp-modal-title').textContent=plan?'Edit Cook Plan':'New Cook Plan';
   document.getElementById('cp-title').value=plan?(plan.title||''):'';
   document.getElementById('cp-date').value=plan?(plan.target_date||''):'';
+  syncDateWrap(document.getElementById('cp-date'));
   document.getElementById('cp-steps').value=plan?(plan.steps||''):'';
   const liveIds=new Set(items.map(it=>it.id));
   cpModalFridgeIds=[];
@@ -5245,6 +5649,7 @@ function undoCookPlanAiFill(){
   if(!cpAiPrevSnapshot) return;
   document.getElementById('cp-title').value=cpAiPrevSnapshot.title||'';
   document.getElementById('cp-date').value=cpAiPrevSnapshot.target_date||'';
+  syncDateWrap(document.getElementById('cp-date'));
   document.getElementById('cp-steps').value=cpAiPrevSnapshot.steps||'';
   cpModalFridgeIds=[...(cpAiPrevSnapshot.fridge_item_ids||[])];
   cpModalMissing=[...(cpAiPrevSnapshot.missing||[])];
@@ -5324,10 +5729,40 @@ async function toggleCookPlanPriority(id){
     await loadCookPlan();
   }
 }
+function promptCookedPlan(id){
+  cookedPromptId=(cookedPromptId===id)?null:id;
+  if(cookedPromptId===id) openQuickAddDishId=null;
+  playDoorSound('tap');
+  renderCookPlan();
+}
+function cancelCookedPrompt(){
+  cookedPromptId=null;
+  renderCookPlan();
+}
+async function finishCookPlan(id,mode){
+  const plan=cookPlan.find(p=>p.id===id);
+  const title=plan?plan.title:'Cook Plan';
+  const keep=(mode==='save');
+  const r=await fetch('/api/cook-plan/'+id+'/cooked',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({keep})});
+  if(r.status===401){ location.reload(); return; }
+  if(r.ok){
+    if(cookedPromptId===id) cookedPromptId=null;
+    if(openQuickAddDishId===id) openQuickAddDishId=null;
+    haptic(10);
+    await Promise.all([loadCookPlan(), load()]);
+    if(keep) showActionHud('Saved for Future', title, 'ok');
+    else showActionHud('Meal Cooked', title+' · Removed', 'cook');
+  } else {
+    showToast('⚠️ Could not update Cook Plan');
+  }
+}
 async function delCookPlan(id,cooked){
   const r=await fetch('/api/cook-plan/'+id+(cooked?'?cooked=1':''),{method:'DELETE'});
   if(r.ok){
     if(openQuickAddDishId===id) openQuickAddDishId=null;
+    if(cookedPromptId===id) cookedPromptId=null;
     await Promise.all([loadCookPlan(), load()]);
     showToast(cooked?'✓ Marked cooked and updated inventory':'Removed from Cook Plan');
   }
@@ -5476,6 +5911,14 @@ async function loadApiLogs(){
       `<span class="log-path">${esc(l.method)} ${esc(l.path)}</span></div>`+
       `<div class="log-meta">${esc(l.ts)} · ${esc(l.actor)} (${esc(l.client)}) · ${esc(l.ip)} · ${l.ms}ms</div></div>`;
   }).join(''):'<div class="empty" style="padding:12px 0">No API calls logged yet.</div>';
+}
+function exportApiLogs(){
+  const q=new URLSearchParams();
+  const a=document.getElementById('log-actor')?.value||'';
+  const s=document.getElementById('log-status')?.value||'';
+  if(a) q.set('actor',a);
+  if(s) q.set('status',s);
+  downloadFile('/api/logs.csv'+(q.toString()?'?'+q.toString():''),'fridge-api-logs.csv');
 }
 async function clearApiLogs(){
   if(!confirm('Clear all saved API call logs?')) return;
@@ -6033,250 +6476,6 @@ def _icon_png_uncached(size):
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
-
-_HAND_GRIP_CACHE = None
-_HAND_GRIP_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAU8AAAGQCAMAAAAZexI6AAADAFBMVEUAAADwuZf1xqXpqIfOhmrzwJ3ZlXe0Z1HGfGLim3rEdluo"
-    "W0dxNSi7c1vloX6MSDjvu6RaJBtnLCGXVkRjKB3YmoW6eWP////cpI9/AAD/AABtNinDbVTinoJ/f39tNyt7QzV2OztVAABuOS2q"
-    "VVWWUT54RTd5RDVVVVVtOi5cKSF/fwBVVQCKV0mcYlCxZVBsOi5RHRZ2Rzm0aVTMhGu7g23/f394QjP40LXeoH6BPS6QZlWESjqL"
-    "WU2TZFOse24+Pj7QgmQ/PwCqXEhqOy6VTkCYdmr518OIVUV8V0/FemL//wC7c1t4QTJkLiM/AADHdVzLe2KUaWZ7U0RcKyLjrqGA"
-    "STtuZWVmZjNuSjuyZlGFTD57PQDKmJZ6TEN8VDd/fz90S0V5aVTBdl2si4uqVQBdLCOZMzNmLiVVKioA////5M+winfJgF9/AH/P"
-    "qqqqAACqqqrQs5aqqlV8TEF8UjxeLiS3lXXOjoC0fFqcUj6kUT57QDAAAP/JhGiBTkEA/wDLjHKRSTiCSTmhTj1aKh7LfWGkXEtV"
-    "PypeNCl///+wa2v/qlXgjW7VuLjds6Xa2ra/n5+/v796UUHwxqr/AP9/f/9/v79/TGb//7+FTUKBTkCfXz+BUT6CUT+JUUOebmCM"
-    "cleZmWaZmZlmM0SjW0+ibFy1b2CubmGic2S7dGC8dWKyf5m2kbaqqn9jLyhqLyR/Kiq5oou//7+///9VVSrPfl1ISG1dRDNfMSde"
-    "MCPHf29eOS1cNC7Ie2DIeWHSgl7NgGPQgWPMmczUqn9fJB7csJzMzMz/qqrpv6r/1NT//3///9QAf38AAAAAAAAAAAAAAAAAAAAA"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABFtg/6AAABAHRSTlMA/v7+"
-    "/v/+/v7+/v77/v/+/v78/f7+/gH+AgHQ/v8Crv0FA5AD/k5tA235AgMu/adS/jNVqv4Cj/7//hZNFikRBFIEpzH+EP9JEq0BqKvT"
-    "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"
-)
-
-
-def _hand_grip_png():
-    global _HAND_GRIP_CACHE
-    if _HAND_GRIP_CACHE is None:
-        _HAND_GRIP_CACHE = base64.b64decode(_HAND_GRIP_B64)
-    return _HAND_GRIP_CACHE
 
 
 MANIFEST = json.dumps({
@@ -7330,7 +7529,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(raw_path).path
             if not (path.startswith("/api/") or path == "/login"):
                 return
-            if self.command == "GET" and path == "/api/logs":
+            if self.command == "GET" and path in ("/api/logs", "/api/logs.csv"):
                 return
             actor = getattr(self, "_req_actor", "")
             if not actor:
@@ -7400,6 +7599,21 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             hits.append(now)
             _scan_attempts[ip] = hits
+            return True
+
+    def _ai_allowed(self):
+        ip, now = self.client_address[0], time.time()
+        with _ai_lock:
+            if len(_ai_attempts) > 1000:
+                for k in [k for k, v in _ai_attempts.items()
+                          if not v or now - v[-1] >= 300]:
+                    del _ai_attempts[k]
+            hits = [t for t in _ai_attempts.get(ip, []) if now - t < 300]
+            if len(hits) >= 15:
+                _ai_attempts[ip] = hits
+                return False
+            hits.append(now)
+            _ai_attempts[ip] = hits
             return True
 
     def _cookie_authed(self):
@@ -7495,9 +7709,6 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/icon-192.png", "/icon-512.png"):
             size = 192 if "192" in path else 512
             return self._send(200, "image/png", _icon_png(size),
-                              {"Cache-Control": "public, max-age=604800"})
-        if path == "/hand-grip.png":
-            return self._send(200, "image/png", _hand_grip_png(),
                               {"Cache-Control": "public, max-age=604800"})
         if not self._authed():
             if path.startswith("/api/"):
@@ -7731,7 +7942,7 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT id, text, author, created FROM notes ORDER BY id DESC LIMIT 100"
                 ).fetchall()
             self._json([dict(r) for r in rows])
-        elif path == "/api/logs":
+        elif path in ("/api/logs", "/api/logs.csv"):
             if not self._cookie_authed():
                 return self._json({"error": "login required"}, 403)
             actor_f = (qs.get("actor") or [""])[0].strip()
@@ -7753,6 +7964,19 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
                 total = conn.execute("SELECT COUNT(*) FROM api_logs").fetchone()[0]
+            if path == "/api/logs.csv":
+                def q(v):
+                    v = str(v if v is not None else "")
+                    if v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                        v = "'" + v
+                    return '"' + v.replace('"', '""') + '"'
+                cols = ("id", "ts", "actor", "client", "ip", "method", "path", "status", "ms")
+                lines = [",".join(cols)] + [",".join(q(r[k]) for k in cols) for r in rows]
+                body = ("\n".join(lines) + "\n").encode("utf-8-sig")
+                self._headers(200, "text/csv; charset=utf-8", len(body),
+                              {"Content-Disposition": "attachment; filename=fridge-api-logs.csv"})
+                self.wfile.write(body)
+                return
             self._json({"logs": rows, "total": total})
         elif path == "/api/cook-plan":
             with db() as conn:
@@ -7977,6 +8201,10 @@ class Handler(BaseHTTPRequestHandler):
                                "code": code, "allergens": allergens,
                                "source": "openfoodfacts"})
         if path == "/api/cook":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            if not self._ai_allowed():
+                return self._json({"error": "Too many AI requests. Wait a few minutes."}, 429)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
@@ -8037,6 +8265,10 @@ class Handler(BaseHTTPRequestHandler):
                     })
             return self._json({"recipes": recipes})
         if path == "/api/ai-sort":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            if not self._ai_allowed():
+                return self._json({"error": "Too many AI requests. Wait a few minutes."}, 429)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
@@ -8089,6 +8321,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ids": ranked, "source": "local",
                                "reason": reason, "prompt": prompt_text})
         if path == "/api/cook-plan/ai-assist":
+            if not self._cookie_authed():
+                return self._json({"error": "login required"}, 403)
+            if not self._ai_allowed():
+                return self._json({"error": "Too many AI requests. Wait a few minutes."}, 429)
             d = self._body()
             if d is None:
                 return self._json({"error": "request too large"}, 413)
@@ -8487,6 +8723,34 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
             return self._json({"id": cur.lastrowid}, 201)
         parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["api", "cook-plan"] and parts[2].isdigit() and parts[3] == "cooked":
+            d = self._body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            cp_id = int(parts[2])
+            keep = bool(d.get("keep")) if isinstance(d, dict) else False
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cp = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
+                if cp is None:
+                    conn.rollback()
+                    return self._json({"error": "not found"}, 404)
+                _deduct_or_release_cp_items(conn, cp, cooked=True)
+                if keep:
+                    conn.execute(
+                        "UPDATE cook_plan SET item_id=NULL, planned_qty=0, item_ids_json='[]', "
+                        "item_qtys_json='{}', target_date='', priority=0 WHERE id=?",
+                        (cp_id,))
+                    updated = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
+                else:
+                    conn.execute("DELETE FROM cook_plan WHERE id=?", (cp_id,))
+                    updated = None
+                conn.commit()
+            _check_staples()
+            res = {"ok": True, "kept": keep}
+            if updated is not None:
+                res["plan"] = _serialize_cook_plan(updated)
+            return self._json(res)
         if len(parts) == 4 and parts[:2] == ["api", "items"] and parts[2].isdigit() and parts[3] == "plan":
             d = self._body()
             if d is None:
@@ -8499,6 +8763,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "invalid quantity"}, 400)
             if not math.isfinite(add_qty) or add_qty < 0 or add_qty > MAX_QTY:
                 return self._json({"error": "invalid quantity"}, 400)
+            target_cp_id = None
+            if d.get("cook_plan_id") is not None and str(d.get("cook_plan_id")).strip():
+                try:
+                    target_cp_id = int(d["cook_plan_id"])
+                except (TypeError, ValueError):
+                    return self._json({"error": "invalid cook_plan_id"}, 400)
+            create_new = bool(d.get("create_new"))
+            new_title = str(d.get("new_title") or "").strip()[:120]
+            if new_title:
+                create_new = True
             with db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
@@ -8508,9 +8782,26 @@ class Handler(BaseHTTPRequestHandler):
                 total = max(0.0, float(row["qty"] or 0))
                 cur_p = min(total, max(0.0, float(row["planned_qty"] or 0)))
                 if clear_flag or add_qty == 0:
-                    new_p = 0.0
                     conn.execute("UPDATE items SET planned_qty=0 WHERE id=?", (item_id,))
-                    conn.execute("DELETE FROM cook_plan WHERE item_id=?", (item_id,))
+                    for cp_r in conn.execute("SELECT * FROM cook_plan").fetchall():
+                        qmap = _cp_item_qtys(cp_r)
+                        ser_r = _serialize_cook_plan(cp_r)
+                        ids_r = list(ser_r["fridge_item_ids"])
+                        if item_id in qmap or cp_r["item_id"] == item_id or item_id in ids_r:
+                            qmap.pop(item_id, None)
+                            ids_r = [x for x in ids_r if x != item_id]
+                            if cp_r["item_id"] == item_id and not qmap and not ids_r and cp_r["title"] == row["name"]:
+                                conn.execute("DELETE FROM cook_plan WHERE id=?", (cp_r["id"],))
+                            else:
+                                if qmap:
+                                    new_legacy_id, new_legacy_pq = next(iter(qmap.items()))
+                                else:
+                                    new_legacy_id, new_legacy_pq = (None, 0.0)
+                                conn.execute(
+                                    "UPDATE cook_plan SET item_id=?, planned_qty=?, item_ids_json=?, "
+                                    "item_qtys_json=? WHERE id=?",
+                                    (new_legacy_id, new_legacy_pq, json.dumps(ids_r),
+                                     json.dumps({str(k): v for k, v in qmap.items()}), cp_r["id"]))
                     conn.commit()
                     return self._json({"ok": True, "item_id": item_id, "qty": total,
                                        "planned_qty": 0.0, "free_qty": total, "unit": row["unit"]})
@@ -8521,31 +8812,74 @@ class Handler(BaseHTTPRequestHandler):
                 new_p = round(min(total, cur_p + add_qty), 6)
                 conn.execute("UPDATE items SET planned_qty=? WHERE id=?", (new_p, item_id))
                 unit = row["unit"] or ""
-                qty_label = f"{new_p:g}" + (f" {unit}" if unit else "")
-                uses_json = json.dumps([f"{row['name']} ({qty_label})"])
-                existing = conn.execute(
-                    "SELECT id FROM cook_plan WHERE item_id=? ORDER BY id DESC LIMIT 1",
-                    (item_id,)).fetchone()
-                if existing:
+                add_qty_label = f"{add_qty:g}" + (f" {unit}" if unit else "")
+                if target_cp_id is not None:
+                    existing_cp = conn.execute("SELECT * FROM cook_plan WHERE id=?", (target_cp_id,)).fetchone()
+                    if existing_cp is None:
+                        conn.rollback()
+                        return self._json({"error": "cook plan not found"}, 404)
+                    ser = _serialize_cook_plan(existing_cp)
+                    ids_list = list(ser["fridge_item_ids"])
+                    if item_id not in ids_list:
+                        ids_list.append(item_id)
+                    qmap = _cp_item_qtys(existing_cp)
+                    plan_item_qty = round(qmap.get(item_id, 0.0) + add_qty, 6)
+                    qmap[item_id] = plan_item_qty
+                    plan_qty_label = f"{plan_item_qty:g}" + (f" {unit}" if unit else "")
+                    uses_list = [u for u in ser["uses"]
+                                 if not str(u or "").strip().lower().startswith(row["name"].lower() + " (")
+                                 and str(u or "").strip().lower() != row["name"].lower()]
+                    uses_list.append(f"{row['name']} ({plan_qty_label})")
+                    leg_id = existing_cp["item_id"] if existing_cp["item_id"] is not None else item_id
+                    leg_pq = plan_item_qty if leg_id == item_id else float(existing_cp["planned_qty"] or 0)
                     conn.execute(
-                        "UPDATE cook_plan SET uses_json=?, planned_qty=?, item_ids_json=? WHERE id=?",
-                        (uses_json, new_p, json.dumps([item_id]), existing["id"]))
-                    cp_id = existing["id"]
-                else:
+                        "UPDATE cook_plan SET uses_json=?, item_ids_json=?, item_qtys_json=?, "
+                        "item_id=?, planned_qty=? WHERE id=?",
+                        (json.dumps(uses_list), json.dumps(ids_list),
+                         json.dumps({str(k): v for k, v in qmap.items()}),
+                         leg_id, leg_pq, target_cp_id))
+                    cp_id = target_cp_id
+                    plan_title = existing_cp["title"]
+                elif create_new:
+                    plan_title = new_title or row["name"]
+                    uses_json = json.dumps([f"{row['name']} ({add_qty_label})"])
                     cur = conn.execute(
                         "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
-                        "cuisine, meal_style, diet, priority, created, item_id, planned_qty, item_ids_json) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (row["name"], uses_json, "[]",
-                         f"Planned {qty_label} from {row['location']}.",
+                        "cuisine, meal_style, diet, priority, created, item_id, planned_qty, item_ids_json, item_qtys_json) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (plan_title, uses_json, "[]",
+                         f"Planned {add_qty_label} of {row['name']} from {row['location']}.",
                          "any", "any", "none", 0, _now().strftime("%Y-%m-%d %H:%M"),
-                         item_id, new_p, json.dumps([item_id])))
+                         item_id, add_qty, json.dumps([item_id]), json.dumps({str(item_id): add_qty})))
                     cp_id = cur.lastrowid
+                else:
+                    qty_label = f"{new_p:g}" + (f" {unit}" if unit else "")
+                    uses_json = json.dumps([f"{row['name']} ({qty_label})"])
+                    existing = conn.execute(
+                        "SELECT id, title FROM cook_plan WHERE item_id=? ORDER BY id DESC LIMIT 1",
+                        (item_id,)).fetchone()
+                    if existing:
+                        conn.execute(
+                            "UPDATE cook_plan SET uses_json=?, planned_qty=?, item_ids_json=?, item_qtys_json=? WHERE id=?",
+                            (uses_json, new_p, json.dumps([item_id]), json.dumps({str(item_id): new_p}), existing["id"]))
+                        cp_id = existing["id"]
+                        plan_title = existing["title"]
+                    else:
+                        plan_title = row["name"]
+                        cur = conn.execute(
+                            "INSERT INTO cook_plan (title, uses_json, missing_json, steps, "
+                            "cuisine, meal_style, diet, priority, created, item_id, planned_qty, item_ids_json, item_qtys_json) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (plan_title, uses_json, "[]",
+                             f"Planned {qty_label} from {row['location']}.",
+                             "any", "any", "none", 0, _now().strftime("%Y-%m-%d %H:%M"),
+                             item_id, new_p, json.dumps([item_id]), json.dumps({str(item_id): new_p})))
+                        cp_id = cur.lastrowid
                 conn.commit()
             return self._json({
                 "ok": True, "item_id": item_id, "qty": total,
                 "planned_qty": new_p, "free_qty": round(max(0.0, total - new_p), 6),
-                "unit": unit, "cook_plan_id": cp_id,
+                "unit": unit, "cook_plan_id": cp_id, "plan_title": plan_title,
             })
         if len(parts) == 4 and parts[:2] == ["api", "shopping"] and parts[2].isdigit() and parts[3] == "bought":
             body = self._body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
@@ -8654,8 +8988,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "request too large"}, 413)
             cp_id = int(parts[2])
             with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
                 if row is None:
+                    conn.rollback()
                     return self._json({"error": "not found"}, 404)
                 cur_cp = _serialize_cook_plan(row)
                 edit_keys = {"title", "target_date", "fridge_item_ids", "uses", "missing",
@@ -8668,10 +9004,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True, "priority": prio})
                 title = str(d.get("title") if "title" in d else cur_cp["title"]).strip()[:120]
                 if not title:
+                    conn.rollback()
                     return self._json({"error": "title required"}, 400)
                 if "target_date" in d:
                     target_date = _valid_target_date(d.get("target_date"))
                     if target_date is None:
+                        conn.rollback()
                         return self._json({"error": "invalid target_date (use YYYY-MM-DD)"}, 400)
                 else:
                     target_date = cur_cp["target_date"]
@@ -8710,6 +9048,19 @@ class Handler(BaseHTTPRequestHandler):
                     inv_rows, raw_ids=raw_ids, raw_uses=raw_uses, raw_missing=raw_missing,
                     keep_basics=keep_basics,
                 )
+                matched_set = set(matched_ids)
+                qmap = _cp_item_qtys(row)
+                for iid, pq in list(qmap.items()):
+                    if iid not in matched_set:
+                        qmap.pop(iid, None)
+                        conn.execute(
+                            "UPDATE items SET planned_qty = MAX(0, planned_qty - ?) WHERE id=?",
+                            (pq, iid))
+                if qmap:
+                    new_leg_id, new_leg_pq = next(iter(qmap.items()))
+                else:
+                    new_leg_id, new_leg_pq = (None, 0.0)
+                new_qmap_json = json.dumps({str(k): v for k, v in qmap.items()})
                 steps = str(
                     d["steps"] if "steps" in d else (d["notes"] if "notes" in d else cur_cp["steps"])
                 ).strip()[:800]
@@ -8723,9 +9074,11 @@ class Handler(BaseHTTPRequestHandler):
                 prio = (1 if d["priority"] else 0) if "priority" in d else cur_cp["priority"]
                 conn.execute(
                     "UPDATE cook_plan SET title=?, target_date=?, item_ids_json=?, uses_json=?, "
-                    "missing_json=?, steps=?, cuisine=?, meal_style=?, diet=?, priority=? WHERE id=?",
+                    "missing_json=?, steps=?, cuisine=?, meal_style=?, diet=?, priority=?, "
+                    "item_id=?, planned_qty=?, item_qtys_json=? WHERE id=?",
                     (title, target_date, json.dumps(matched_ids), json.dumps(uses),
-                     json.dumps(missing), steps, cuisine, meal_style, diet, prio, cp_id))
+                     json.dumps(missing), steps, cuisine, meal_style, diet, prio,
+                     new_leg_id, new_leg_pq, new_qmap_json, cp_id))
                 conn.commit()
                 updated = conn.execute("SELECT * FROM cook_plan WHERE id=?", (cp_id,)).fetchone()
             res = _serialize_cook_plan(updated)
@@ -8733,6 +9086,58 @@ class Handler(BaseHTTPRequestHandler):
             if matched_fridge_name:
                 res["matched_fridge"] = matched_fridge_name
             return self._json(res)
+        if len(parts) == 3 and parts[:2] == ["api", "shopping"] and parts[2].isdigit():
+            d = self._body()
+            if d is None:
+                return self._json({"error": "request too large"}, 413)
+            shop_id = int(parts[2])
+            with db() as conn:
+                row = conn.execute("SELECT * FROM shopping WHERE id=?", (shop_id,)).fetchone()
+                if row is None:
+                    return self._json({"error": "not found"}, 404)
+                if "name" in d:
+                    if not isinstance(d["name"], str):
+                        return self._json({"error": "name must be a string"}, 400)
+                    name = d["name"].strip()[:100]
+                    if not name:
+                        return self._json({"error": "name required"}, 400)
+                else:
+                    name = row["name"]
+                if "unit" in d:
+                    if not isinstance(d["unit"], str):
+                        return self._json({"error": "unit must be a string"}, 400)
+                    unit = d["unit"].strip()[:20]
+                else:
+                    unit = row["unit"]
+                if "qty" in d:
+                    if isinstance(d["qty"], bool):
+                        return self._json({"error": "invalid quantity"}, 400)
+                    try:
+                        qty = float(d["qty"])
+                    except (TypeError, ValueError):
+                        return self._json({"error": "invalid quantity"}, 400)
+                    if not math.isfinite(qty) or qty <= 0 or qty > MAX_QTY:
+                        return self._json({"error": "invalid quantity"}, 400)
+                elif "delta" in d:
+                    if isinstance(d["delta"], bool):
+                        return self._json({"error": "invalid delta"}, 400)
+                    try:
+                        delta = float(d["delta"])
+                    except (TypeError, ValueError):
+                        return self._json({"error": "invalid delta"}, 400)
+                    if not math.isfinite(delta) or abs(delta) > MAX_QTY:
+                        return self._json({"error": "invalid delta"}, 400)
+                    qty = round(max(0.1, min(MAX_QTY, float(row["qty"] or 1) + delta)), 6)
+                else:
+                    qty = float(row["qty"] or 1)
+                conn.execute("UPDATE shopping SET name=?, qty=?, unit=? WHERE id=?",
+                             (name, qty, unit, shop_id))
+                conn.commit()
+                def_loc = _default_bought_location(conn, name)[0]
+            return self._json({
+                "ok": True, "id": shop_id, "name": name, "qty": qty, "unit": unit,
+                "section": _section(name), "default_location": def_loc,
+            })
         if len(parts) != 3 or parts[:2] != ["api", "items"] or not parts[2].isdigit():
             return self._json({"error": "not found"}, 404)
         d = self._body()
@@ -8818,31 +9223,8 @@ class Handler(BaseHTTPRequestHandler):
             with db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 cp = conn.execute("SELECT * FROM cook_plan WHERE id=?", (int(parts[2]),)).fetchone()
-                if cp and cp["item_id"] and float(cp["planned_qty"] or 0) > 0:
-                    pq = float(cp["planned_qty"] or 0)
-                    it = conn.execute("SELECT * FROM items WHERE id=?", (cp["item_id"],)).fetchone()
-                    if it:
-                        cur_q = float(it["qty"] or 0)
-                        new_p = round(max(0.0, float(it["planned_qty"] or 0) - pq), 6)
-                        if cooked:
-                            new_q = round(max(0.0, cur_q - pq), 6)
-                            if new_q <= 0:
-                                today = _today().isoformat()
-                                wasted = 1 if (it["expiry"] and it["expiry"] < today) else 0
-                                conn.execute(
-                                    "INSERT INTO history (name, qty, unit, location, expiry, added,"
-                                    " removed, reason, wasted, canonical, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                                    (it["name"], cur_q, it["unit"], it["location"],
-                                     it["expiry"], it["added"], today, "used_up", wasted,
-                                     it["canonical"] if "canonical" in it.keys() else "",
-                                     it["kind"] if "kind" in it.keys() and it["kind"] == "cooked" else "raw"))
-                                conn.execute("DELETE FROM items WHERE id=?", (it["id"],))
-                            else:
-                                conn.execute(
-                                    "UPDATE items SET qty=?, planned_qty=MIN(?, ?) WHERE id=?",
-                                    (new_q, new_p, new_q, it["id"]))
-                        else:
-                            conn.execute("UPDATE items SET planned_qty=? WHERE id=?", (new_p, it["id"]))
+                if cp:
+                    _deduct_or_release_cp_items(conn, cp, cooked=cooked)
                 conn.execute("DELETE FROM cook_plan WHERE id=?", (int(parts[2]),))
                 conn.commit()
             if cooked:

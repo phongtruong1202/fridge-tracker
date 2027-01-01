@@ -60,9 +60,10 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         app.API_TOKEN = ""
         app._login_attempts.clear()
         app._scan_attempts.clear()
+        app._ai_attempts.clear()
         with app.db() as conn:
             for table in ("items", "shopping", "staples", "history", "learned_names",
-                          "canonical_map", "settings", "push_subs", "notes", "api_logs"):
+                          "canonical_map", "settings", "push_subs", "notes", "api_logs", "cook_plan"):
                 conn.execute(f"DELETE FROM {table}")
             conn.commit()
         backup_dir = Path(app.BACKUP_DIR)
@@ -374,13 +375,13 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/magnet/2")[0], 404)
 
     def test_v530_mobile_pwa_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.38")
+        self.assertEqual(app.APP_VERSION, "5.39")
         self.assertIn("document.querySelector('#doors .door.left')", app.PAGE)
         self.assertIn("document.querySelector('#doors .door.right')", app.PAGE)
         self.assertNotIn("Remove door photo", app.PAGE)
         self.assertNotIn('id="doorfile"', app.PAGE)
         self.assertIn("window.scrollTo(0, 0)", app.PAGE)
-        self.assertIn("showToast('🛒 Added '+i.name+' to shopping list')", app.PAGE)
+        self.assertIn("showActionHud('Added to Shopping', i.name, 'shop')", app.PAGE)
         self.assertNotIn("toast('", app.PAGE)
         self.assertNotIn("#7dd3fc", app.PAGE)
         self.assertIn("if(se&&se.name==='AbortError') return;", app.PAGE)
@@ -844,7 +845,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
                 os.environ["FRIDGE_VOSK_MODEL"] = prev_env
 
     def test_v534_inventory_voice_search_ui_guards(self):
-        self.assertEqual(app.APP_VERSION, "5.38")
+        self.assertEqual(app.APP_VERSION, "5.39")
         # Inventory mic button must run Voice Search in place, NOT switch to +Add.
         self.assertIn(
             'id="search-voice-btn" class="voice-btn" onclick="startVoiceSearch()" '
@@ -907,7 +908,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertIn("🖼️ Upload from Photo/File", scan_panel)
         # Unified single full-width item detail panel across Fridge View and List View, unified expiry pill, Date added popover, Move dropdown, and compartment hint.
         for tok in (
-            ".detail-full{width:100%}",
+            ".detail-full{position:relative;z-index:12;width:100%}",
             "detail-block",
             'class="st-ico-btn"',
             'class="st-close"',
@@ -1334,11 +1335,7 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
             'class="st-hero-ico"',
             "width:68px;height:68px;flex:0 0 68px;border-radius:16px",
             ".shelf-grid.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}",
-            ".hand-hold{position:relative;padding:38px 0 90px 48px",
-            ".hand-card-box{position:relative;width:100%}",
-            ".hand-grip-img{position:absolute;left:0;top:-23.53%;height:191.76%",
-            'class="hand-grip-img" src="/hand-grip.png"',
-            "body.has-sel main{padding-bottom:118px}",
+            ".detail-bay{position:relative;z-index:12;margin:10px 0 12px",
             "function isInShopping(i)",
             ".st-shop-btn.added{",
             "✓ In shopping list",
@@ -1370,13 +1367,9 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
             "Clear filter",
         ):
             self.assertIn(tok, app.PAGE)
-        # 5. Verify /hand-grip.png serves valid PNG bytes & Cook Plan reservation / shopping toggle data flow.
-        st_hg, hdr_hg, body_hg = self.request("GET", "/hand-grip.png", headers={"Cookie": ""})
-        self.assertEqual(st_hg, 200)
-        self.assertEqual(hdr_hg.get("Content-Type"), "image/png")
-        self.assertTrue(body_hg.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertGreater(len(body_hg), 5000)
-        self.assertLess(len(body_hg), 35000)
+        # 5. Verify hand-grip route is removed & Cook Plan reservation / shopping toggle data flow.
+        st_hg, _, _ = self.request("GET", "/hand-grip.png")
+        self.assertEqual(st_hg, 404)
         st, _, b_a = self.request("POST", "/api/items", {
             "name": "Zebra Squash", "qty": 2, "unit": "Pcs", "location": "Fridge", "expiry": "2027-01-10"})
         self.assertEqual(st, 201)
@@ -1591,6 +1584,290 @@ class FridgeTrackerRegressionTests(unittest.TestCase):
         self.assertEqual([x["id"] for x in ordered[:3]], [id_spinach, id_coconut, id_eggs])
         in_plan_only = [x["id"] for x in fridge_only if (x["planned_qty"] > 0 or x["id"] in linked_ids)]
         self.assertEqual(set(in_plan_only), {id_spinach, id_coconut, id_eggs})
+
+    def test_v539_safari_date_wrap_action_hud_and_active_detail_card(self):
+        app_src = Path(app.__file__).read_text(encoding="utf-8")
+        style = app.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+
+        # 1. Zero gripping hand markup/CSS/PNG asset or route remains anywhere in app.py.
+        for removed in ("hand-grip", "hand_grip", "HAND_GRIP", "hand-hold", "hand-card-box", "handJustSelected"):
+            self.assertNotIn(removed, app_src)
+
+        # 2. iOS Safari date-input containment across Add, Inline Edit, Cook Plan, and History.
+        for tok in (
+            ".date-input-wrap{position:relative;width:100%;max-width:100%;height:46px;box-sizing:border-box;",
+            "overflow:hidden;border-radius:10px",
+            ".date-input-wrap input[type=\"date\"]{-webkit-appearance:none;appearance:none;display:block;",
+            "width:100%;max-width:100%;min-width:0;height:100%;min-height:0;margin:0;padding:0 14px;",
+            "border:none;background:transparent;font-size:16px;line-height:46px;",
+            "input[type=\"date\"]::-webkit-date-and-time-value{text-align:left;margin:0}",
+            ".date-input-wrap .date-ph{position:absolute;inset:0;display:flex;align-items:center;",
+            ".add-exp-chips{margin-top:10px;position:relative;z-index:1}",
+            ".ie-chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:10px;position:relative;z-index:1}",
+            'class="date-input-wrap" id="expiry-wrap"',
+            'class="date-input-wrap" id="cp-date-wrap"',
+            'id="ie-exp-wrap-${i.id}"',
+            '<div class="date-input-wrap no-ph"><input type="date" id="hist-from"',
+            '<div class="date-input-wrap no-ph"><input type="date" id="hist-to"',
+            "function syncDateWrap(el)",
+        ):
+            self.assertIn(tok, app.PAGE)
+
+        # 3. Animated green circle checkmark HUD ("Item Added" & "Changes Saved").
+        for tok in (
+            'id="action-hud" class="action-hud"',
+            'class="hud-svg"',
+            'class="hud-ring"',
+            'class="hud-check"',
+            "@keyframes hudPop",
+            "@keyframes chkRing",
+            "@keyframes chkMark",
+            "pointer-events:none",
+            "function showActionHud(title,sub,kind,opts)",
+            "showActionHud(wasEdit?'Changes Saved':'Item Added'",
+            "showActionHud('Changes Saved', name+' · '+payload.location)",
+            "showActionHud('Changes Saved', dup.name+' · '+dup.location)",
+            "#action-hud.show .hud-ring,#action-hud.show .hud-check,#action-hud.show .hud-ico-path{stroke-dashoffset:0}",
+        ):
+            self.assertIn(tok, app.PAGE)
+        self.assertNotIn("showToast('✅ Added '", app.PAGE)
+        self.assertNotIn("showToast('✅ Saved '", app.PAGE)
+
+        # 4. Active detail card: recessed bay, physical lift, specular rim, dynamic backlight, 3px left pill, one-shot border sweep.
+        for tok in (
+            ".detail-bay{position:relative;z-index:12;margin:10px 0 12px;padding:10px 10px 12px;border-radius:20px;",
+            "--dc-rim:inset 0 1px 0 rgba(255,255,255,.14)",
+            "--dc-rim:inset 0 1px 0 rgba(255,255,255,.85)",
+            "0 0 26px -6px rgba(var(--item-accent-rgb,56,189,248),var(--dc-glow-a))",
+            ".detail-bay>.shelf-tray::before{content:'';position:absolute;left:4px;top:14px;bottom:14px;width:3px;",
+            "@keyframes cardLift",
+            "@keyframes borderSweep",
+            ".dc-sweep{position:absolute;inset:0;border-radius:inherit;overflow:hidden;pointer-events:none;z-index:2}",
+            ".shelf-tray.dc-sweep-on .dc-sweep::after{animation:borderSweep .55s ease-out both}",
+            "function itemAccentFor(i)",
+            "function sampleItemIconAccent(item,cardEl)",
+            "if(selectedShelfId===id) detailAnim={id,lift:false,sweep:true};",
+            ".detail-bay>.shelf-tray.dc-lift,.shelf-tray.dc-sweep-on .dc-sweep::after{animation:none}",
+        ):
+            self.assertIn(tok, app.PAGE)
+        self.assertNotIn("infinite", style)
+
+    def test_v539_hud_variants_plan_target_cooked_prompt_and_shop_edit(self):
+        # 1. Relevant animated HUD variants for Shopping, Cook Plan, and Used Up (keeping Undo toast for Used Up).
+        for tok in (
+            'class="hud-ico hud-ico-shop"',
+            'class="hud-ico hud-ico-cook"',
+            'class="hud-ico hud-ico-used"',
+            "#action-hud.hud-shop",
+            "#action-hud.hud-cook",
+            "#action-hud.hud-used",
+            "showActionHud('Added to Shopping', i.name, 'shop')",
+            "showActionHud('Added to Cook Plan', sub, 'cook')",
+            "showActionHud('Used Up', i.name+(i.location?' · '+i.location:''), 'used', {keepToast:true})",
+            "showActionHud('Saved for Future', title, 'ok')",
+            "showActionHud('Meal Cooked', title+' · Removed', 'cook')",
+        ):
+            self.assertIn(tok, app.PAGE)
+
+        # 2. Fridge Cook Plan popover supports adding to an existing Cook Plan OR creating a new one.
+        for tok in (
+            'id="plan-target-${i.id}"',
+            'id="plan-new-title-${i.id}"',
+            "Create new Cook Plan",
+            "function syncPlanTarget(id)",
+            "function promptCookedPlan(id)",
+            "function finishCookPlan(id,mode)",
+            "Save for future",
+            "Remove plan",
+            "function startShopEdit(id)",
+            "function saveShopEdit(id)",
+            "function bumpShop(id,delta)",
+        ):
+            self.assertIn(tok, app.PAGE)
+
+        # Seed two fridge items to test existing-plan & create-new-plan reservation + Cooked Remove vs Save for future.
+        st, _, b1 = self.request("POST", "/api/items", {
+            "name": "Chicken Breast", "qty": 4, "unit": "lb", "location": "Fridge"})
+        self.assertEqual(st, 201, b1)
+        id_chk = json.loads(b1)["id"]
+        st, _, b2 = self.request("POST", "/api/items", {
+            "name": "Broccoli", "qty": 3, "unit": "bag", "location": "Crisper"})
+        self.assertEqual(st, 201, b2)
+        id_broc = json.loads(b2)["id"]
+
+        # Create a new Cook Plan directly from the Fridge item popover.
+        st, _, bp1 = self.request("POST", f"/api/items/{id_chk}/plan", {
+            "qty": 1.5, "create_new": True, "new_title": "Garlic Chicken Stir-Fry"})
+        self.assertEqual(st, 200, bp1)
+        p1 = json.loads(bp1)
+        self.assertEqual(p1["plan_title"], "Garlic Chicken Stir-Fry")
+        self.assertEqual(p1["planned_qty"], 1.5)
+        cp_id = p1["cook_plan_id"]
+
+        # Verify the newly created plan appears in GET /api/cook-plan.
+        plans = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["id"], cp_id)
+        self.assertEqual(plans[0]["title"], "Garlic Chicken Stir-Fry")
+
+        # Add a second fridge item (Broccoli) into the SAME existing Cook Plan.
+        st, _, bp2 = self.request("POST", f"/api/items/{id_broc}/plan", {
+            "qty": 1, "cook_plan_id": cp_id})
+        self.assertEqual(st, 200, bp2)
+        p2 = json.loads(bp2)
+        self.assertEqual(p2["cook_plan_id"], cp_id)
+        self.assertEqual(p2["plan_title"], "Garlic Chicken Stir-Fry")
+        plans_after = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual(len(plans_after), 1)
+        self.assertEqual(set(plans_after[0]["fridge_item_ids"]), {id_chk, id_broc})
+        self.assertEqual(plans_after[0]["item_qtys"], {str(id_chk): 1.5, str(id_broc): 1.0})
+
+        # 3. Cooked -> "Save for future" (keep=True): deducts BOTH items' reserved qty & keeps plan reusable.
+        st, _, bc_keep = self.request("POST", f"/api/cook-plan/{cp_id}/cooked", {"keep": True})
+        self.assertEqual(st, 200, bc_keep)
+        keep_res = json.loads(bc_keep)
+        self.assertTrue(keep_res["kept"])
+        self.assertEqual(keep_res["plan"]["title"], "Garlic Chicken Stir-Fry")
+        self.assertEqual(keep_res["plan"]["item_qtys"], {})
+        self.assertEqual(keep_res["plan"]["planned_qty"], 0.0)
+        inv = {x["id"]: x for x in json.loads(self.request("GET", "/api/items")[2])}
+        self.assertEqual(inv[id_chk]["qty"], 2.5)
+        self.assertEqual(inv[id_chk]["planned_qty"], 0.0)
+        self.assertEqual(inv[id_broc]["qty"], 2.0)
+        self.assertEqual(inv[id_broc]["planned_qty"], 0.0)
+
+        # Plan is still present in Cook tab; reserve 0.5 lb Chicken into it again, then Cooked -> "Remove" (keep=False).
+        self.assertEqual(self.request("POST", f"/api/items/{id_chk}/plan", {
+            "qty": 0.5, "cook_plan_id": cp_id})[0], 200)
+        st, _, bc_rem = self.request("POST", f"/api/cook-plan/{cp_id}/cooked", {"keep": False})
+        self.assertEqual(st, 200, bc_rem)
+        self.assertFalse(json.loads(bc_rem)["kept"])
+        self.assertEqual(json.loads(self.request("GET", "/api/cook-plan")[2]), [])
+        inv2 = {x["id"]: x for x in json.loads(self.request("GET", "/api/items")[2])}
+        self.assertEqual(inv2[id_chk]["qty"], 2.0)
+        self.assertEqual(inv2[id_chk]["planned_qty"], 0.0)
+
+        # 4. Shopping tab PATCH /api/shopping/<id> (edit name, qty, unit + validation + auth).
+        st, _, bs = self.request("POST", "/api/shopping", {"name": "Oat Milk", "qty": 1})
+        self.assertEqual(st, 201, bs)
+        shop_id = json.loads(bs)["id"]
+        self.assertEqual(
+            self.request("PATCH", f"/api/shopping/{shop_id}", {"qty": 2}, headers={"Cookie": ""})[0], 401)
+        self.assertEqual(self.request("PATCH", f"/api/shopping/{shop_id}", {"qty": 0})[0], 400)
+        self.assertEqual(self.request("PATCH", f"/api/shopping/{shop_id}", {"name": "   "})[0], 400)
+        st, _, b_ed = self.request("PATCH", f"/api/shopping/{shop_id}", {
+            "name": "Organic Oat Milk", "qty": 3, "unit": "carton"})
+        self.assertEqual(st, 200, b_ed)
+        ed = json.loads(b_ed)
+        self.assertEqual(ed["name"], "Organic Oat Milk")
+        self.assertEqual(ed["qty"], 3.0)
+        self.assertEqual(ed["unit"], "carton")
+        rows = json.loads(self.request("GET", "/api/shopping")[2])
+        self.assertEqual(rows[0]["name"], "Organic Oat Milk")
+        self.assertEqual(rows[0]["qty"], 3.0)
+        self.assertEqual(rows[0]["unit"], "carton")
+
+    def test_v539_security_ai_limits_reservation_sync_and_shop_validation(self):
+        # 1. Used Up HUD uses crisp single checkmark geometry (no overlapping double stroke).
+        self.assertIn(
+            '<g class="hud-ico hud-ico-used"><path class="hud-check" d="M17.5 27.8 L24.2 34.4 L37 20.6"',
+            app.PAGE)
+
+        # 2. AI endpoints require browser cookie auth (Bearer rejected with 403) and enforce dedicated 429 limit.
+        app.API_TOKEN = "test-api-token"
+        bearer = {"Authorization": "Bearer test-api-token"}
+        prev_gemini = app._gemini_text
+        try:
+            app._gemini_text = lambda prompt: {"recipes": [], "ids": [], "dish_name": "Test"}
+            for path, body in (
+                ("/api/cook", {"cuisine": "any"}),
+                ("/api/ai-sort", {"prompt": "quick dinner"}),
+                ("/api/cook-plan/ai-assist", {"prompt": "salmon bowl"}),
+            ):
+                self.assertEqual(self.request("POST", path, body, headers=bearer)[0], 403, path)
+                app._ai_attempts.clear()
+                app._ai_attempts["127.0.0.1"] = [time.time()] * 15
+                self.assertEqual(self.request("POST", path, body)[0], 429, path)
+                app._ai_attempts.clear()
+        finally:
+            app._gemini_text = prev_gemini
+
+        # 3. Removing a reserved ingredient via PATCH /api/cook-plan/<id> releases planned_qty and never deducts on Cooked.
+        id_a = json.loads(self.request("POST", "/api/items", {
+            "name": "Pork Belly", "qty": 4, "unit": "lb", "location": "Fridge"})[2])["id"]
+        id_b = json.loads(self.request("POST", "/api/items", {
+            "name": "Green Beans", "qty": 3, "unit": "bag", "location": "Crisper"})[2])["id"]
+        cp_id = json.loads(self.request("POST", f"/api/items/{id_a}/plan", {
+            "qty": 2, "create_new": True, "new_title": "Braised Pork"})[2])["cook_plan_id"]
+        self.assertEqual(self.request("POST", f"/api/items/{id_b}/plan", {
+            "qty": 1, "cook_plan_id": cp_id})[0], 200)
+
+        # Edit plan to remove Pork Belly (keep only Green Beans).
+        st, _, b_patch = self.request("PATCH", f"/api/cook-plan/{cp_id}", {
+            "fridge_item_ids": [id_b], "uses": ["Green Beans"], "missing": []})
+        self.assertEqual(st, 200, b_patch)
+        patched = json.loads(b_patch)
+        self.assertEqual(patched["fridge_item_ids"], [id_b])
+        self.assertEqual(patched["item_id"], id_b)
+        self.assertEqual(patched["planned_qty"], 1.0)
+        self.assertEqual(patched["item_qtys"], {str(id_b): 1.0})
+
+        # Verify Pork Belly planned_qty is released and does not reappear on GET /api/cook-plan.
+        inv = {x["id"]: x for x in json.loads(self.request("GET", "/api/items")[2])}
+        self.assertEqual(inv[id_a]["planned_qty"], 0.0)
+        self.assertEqual(inv[id_a]["qty"], 4.0)
+        self.assertEqual(inv[id_b]["planned_qty"], 1.0)
+        plans = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual(plans[0]["fridge_item_ids"], [id_b])
+
+        # Mark Cooked (keep=True -> Save for future): only Green Beans deducts (3->2), Pork Belly stays 4,
+        # and saved plan clears fridge_item_ids, item_qtys, item_id, planned_qty while preserving uses.
+        st, _, b_keep = self.request("POST", f"/api/cook-plan/{cp_id}/cooked", {"keep": True})
+        self.assertEqual(st, 200, b_keep)
+        kept_plan = json.loads(b_keep)["plan"]
+        self.assertEqual(kept_plan["fridge_item_ids"], [])
+        self.assertEqual(kept_plan["uses"], ["Green Beans"])
+        self.assertEqual(kept_plan["item_qtys"], {})
+        self.assertIsNone(kept_plan["item_id"])
+        self.assertEqual(kept_plan["planned_qty"], 0.0)
+        inv2 = {x["id"]: x for x in json.loads(self.request("GET", "/api/items")[2])}
+        self.assertEqual(inv2[id_a]["qty"], 4.0)
+        self.assertEqual(inv2[id_b]["qty"], 2.0)
+        self.assertEqual(inv2[id_b]["planned_qty"], 0.0)
+
+        # Clearing an item's reservation from a multi-item retained plan removes it from item_ids_json too.
+        self.assertEqual(self.request("POST", f"/api/items/{id_a}/plan", {
+            "qty": 1, "cook_plan_id": cp_id})[0], 200)
+        self.assertEqual(self.request("POST", f"/api/items/{id_b}/plan", {
+            "qty": 1, "cook_plan_id": cp_id})[0], 200)
+        self.assertEqual(self.request("POST", f"/api/items/{id_a}/plan", {"clear": True})[0], 200)
+        plans_after_clear = json.loads(self.request("GET", "/api/cook-plan")[2])
+        self.assertEqual(plans_after_clear[0]["fridge_item_ids"], [id_b])
+        self.assertEqual(plans_after_clear[0]["item_id"], id_b)
+        self.assertEqual(plans_after_clear[0]["planned_qty"], 1.0)
+        self.assertEqual(plans_after_clear[0]["item_qtys"], {str(id_b): 1.0})
+
+        # 4. Strict validation in PATCH /api/shopping/<id> rejects null name/unit and boolean qty/delta.
+        shop_id = json.loads(self.request("POST", "/api/shopping", {"name": "Butter", "qty": 1})[2])["id"]
+        for bad in ({"name": None}, {"unit": None}, {"qty": True}, {"delta": True}):
+            self.assertEqual(self.request("PATCH", f"/api/shopping/{shop_id}", bad)[0], 400, bad)
+
+        # 5. Bought/Put Away uses animated HUD & API Call Logs supports cookie-only CSV export with filter support.
+        self.assertIn("showActionHud('Put Away', d.name+' ('+qtyLbl+') · '+d.location, 'ok')", app.PAGE)
+        self.assertIn("onclick=\"exportApiLogs()\"", app.PAGE)
+        self.assertIn("function exportApiLogs()", app.PAGE)
+        self.assertIn("/api/logs.csv", app.PAGE)
+        self.assertEqual(self.request("GET", "/api/logs.csv", headers={"Cookie": ""})[0], 401)
+        self.assertEqual(self.request("GET", "/api/logs.csv", headers=bearer)[0], 403)
+        self.request("GET", "/api/items", headers={"User-Agent": "Mozilla/5.0 (iPhone)"})
+        st_csv, hdr_csv, body_csv = self.request("GET", "/api/logs.csv?actor=Browser")
+        self.assertEqual(st_csv, 200)
+        self.assertIn("text/csv", hdr_csv.get("Content-Type", ""))
+        self.assertIn("fridge-api-logs.csv", hdr_csv.get("Content-Disposition", ""))
+        csv_text = body_csv.decode("utf-8-sig")
+        self.assertTrue(csv_text.startswith("id,ts,actor,client,ip,method,path,status,ms\n"))
+        self.assertIn('"/api/items"', csv_text)
+        self.assertNotIn('"/api/logs.csv"', csv_text)
 
 
 if __name__ == "__main__":
